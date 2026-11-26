@@ -452,6 +452,22 @@ class ReplySummaryResult(BaseModel):
     summary: str = ""
 
 
+class AiSummaryResult(BaseModel):
+    """Payload for the 阅读页 AI 侧栏「AI 总结」. Short Chinese summary of
+    any email regardless of source language."""
+
+    summary: str
+
+
+class AiTranslateResult(BaseModel):
+    """Payload for the 阅读页 AI 侧栏「AI 翻译」. Full Chinese translation
+    of the email plus a short Chinese summary, returned together so the
+    frontend can render them in one panel."""
+
+    translation: str
+    summary: str
+
+
 class ReplyGenerationRequest(BaseModel):
     """Compose-window「自动回复」payload: the email being replied to plus
     a short user-supplied intent describing what the reply should say.

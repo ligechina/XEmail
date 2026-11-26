@@ -1416,6 +1416,171 @@ def summarize_email_for_reply(
     return text
 
 
+def summarize_email_zh(
+    *,
+    from_email: str,
+    subject: str,
+    body: str,
+    body_char_cap: int = 4000,
+) -> str:
+    """Short Chinese summary of ANY email (any source language). Used by
+    the reading-view AI 侧栏「AI 总结」. Returns plain text (no wrapper).
+    Raises RuntimeError on transport failure.
+
+    Differs from `summarize_email_for_reply`:
+      • Language-agnostic input (English, Chinese, 混合 — all OK);
+      • Not tied to a reply flow — just a general-purpose "gist" digest;
+      • Freeform 4–6 line output rather than two labeled lines.
+    """
+    body_excerpt = (body or "")[:max(0, body_char_cap)]
+    user_msg = (
+        "请用中文总结下面这封邮件的主要内容。要求：\n"
+        "  • 4–6 行，每行一个要点；\n"
+        "  • 聚焦事实、请求、时间节点与关键数字；\n"
+        "  • 不加评论、不加客套、不要 Markdown 符号；\n"
+        "  • 即使来信是英文或其它语言，也请用中文输出。\n\n"
+        f"---\n发件人: {from_email or '(unknown)'}\n"
+        f"主题: {subject or '(无)'}\n\n"
+        f"正文:\n{body_excerpt or '(无)'}"
+    )
+    system_msg = (
+        "你是一名邮件助理，把来信压缩成简洁的中文摘要。"
+        "只输出摘要正文，不要前缀、结论句或 Markdown 代码块。"
+    )
+
+    def _run(max_tokens: int, timeout: int) -> str:
+        payload = {
+            "messages": [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_msg},
+            ],
+            "temperature": 0.2,
+            "max_tokens": max_tokens,
+        }
+        return chat_completion(payload, timeout=timeout).strip()
+
+    try:
+        text = _run(max_tokens=4000, timeout=60)
+    except ValueError as exc:
+        if "empty content" not in str(exc):
+            logger.warning("summarize_email_zh failed: %s", exc)
+            raise RuntimeError(f"调用 DeepSeek 失败: {exc}") from exc
+        logger.warning("summarize_email_zh: empty at 4k, retry at 8k")
+        try:
+            text = _run(max_tokens=8000, timeout=120)
+        except Exception as exc2:
+            logger.warning("summarize_email_zh retry failed: %s", exc2)
+            raise RuntimeError(
+                f"调用 DeepSeek 失败(扩预算后仍无输出): {exc2}"
+            ) from exc2
+    except Exception as exc:
+        logger.warning("summarize_email_zh failed: %s", exc)
+        raise RuntimeError(f"调用 DeepSeek 失败: {exc}") from exc
+
+    if text.startswith("```"):
+        lines = text.split("\n")
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
+def translate_email_to_zh(
+    *,
+    from_email: str,
+    subject: str,
+    body: str,
+    body_char_cap: int = 5000,
+) -> Tuple[str, str]:
+    """Translate the email to Chinese AND produce a short Chinese summary
+    in one call, returned as `(translation, summary)`. Used by the
+    reading-view AI 侧栏「AI 翻译」.
+
+    Uses a plain-text delimiter format rather than JSON because the
+    translation body may contain newlines, quotes and other characters
+    the model sometimes fails to escape; a delimiter is more robust.
+    Raises RuntimeError on transport failure.
+    """
+    body_excerpt = (body or "")[:max(0, body_char_cap)]
+    DELIM_T = "【中文翻译】"
+    DELIM_S = "【中文摘要】"
+    user_msg = (
+        f"请把下面的邮件翻译成中文，并另外写一个简短的中文摘要。\n"
+        f"严格按以下两段格式输出（保持两个中文方括号标题原样，中间用空行分隔）：\n\n"
+        f"{DELIM_T}\n<主题的中文翻译 + 正文的中文翻译，保持分段>\n\n"
+        f"{DELIM_S}\n<4–6 行中文摘要，聚焦事实、请求与时间节点>\n\n"
+        f"---\n发件人: {from_email or '(unknown)'}\n"
+        f"主题: {subject or '(无)'}\n\n"
+        f"正文:\n{body_excerpt or '(无)'}"
+    )
+    system_msg = (
+        "你是邮件翻译助手。翻译要忠实、流畅；专有名词、时间、金额、"
+        "链接保持原样。摘要要简短精炼。只输出指定格式的两段内容，"
+        "不要任何前后说明或 Markdown 代码块。"
+    )
+
+    def _run(max_tokens: int, timeout: int) -> str:
+        payload = {
+            "messages": [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": user_msg},
+            ],
+            "temperature": 0.2,
+            "max_tokens": max_tokens,
+        }
+        return chat_completion(payload, timeout=timeout).strip()
+
+    # Translation output is a superset of a summary, so budget is tighter.
+    # Start at 6k, escalate to 12k on empty — a long email can easily
+    # double in token count after Chinese translation + summary.
+    try:
+        text = _run(max_tokens=6000, timeout=90)
+    except ValueError as exc:
+        if "empty content" not in str(exc):
+            logger.warning("translate_email_to_zh failed: %s", exc)
+            raise RuntimeError(f"调用 DeepSeek 失败: {exc}") from exc
+        logger.warning("translate_email_to_zh: empty at 6k, retry at 12k")
+        try:
+            text = _run(max_tokens=12000, timeout=180)
+        except Exception as exc2:
+            logger.warning("translate_email_to_zh retry failed: %s", exc2)
+            raise RuntimeError(
+                f"调用 DeepSeek 失败(扩预算后仍无输出): {exc2}"
+            ) from exc2
+    except Exception as exc:
+        logger.warning("translate_email_to_zh failed: %s", exc)
+        raise RuntimeError(f"调用 DeepSeek 失败: {exc}") from exc
+
+    if text.startswith("```"):
+        lines = text.split("\n")
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+
+    # Parse delimited sections. The model is usually compliant; if not,
+    # fall back to "whole text is the translation, summary is empty"
+    # rather than failing — partial output is more useful than none.
+    translation = ""
+    summary = ""
+    t_idx = text.find(DELIM_T)
+    s_idx = text.find(DELIM_S)
+    if t_idx >= 0 and s_idx > t_idx:
+        translation = text[t_idx + len(DELIM_T): s_idx].strip()
+        summary = text[s_idx + len(DELIM_S):].strip()
+    elif t_idx >= 0 and s_idx < 0:
+        translation = text[t_idx + len(DELIM_T):].strip()
+    elif s_idx >= 0 and t_idx < 0:
+        summary = text[s_idx + len(DELIM_S):].strip()
+        translation = text[:s_idx].strip()
+    else:
+        translation = text
+    return translation, summary
+
+
 def generate_compose_draft(
     *,
     intent: str,

@@ -2395,6 +2395,87 @@
         background: var(--primary);
         color: #fff;
       }
+      /* AI side pane — opens from the right edge, holds 总结/回复/翻译
+         buttons and their output. Mutually exclusive with the docked
+         compose window so the two don't fight for the same anchor. */
+      :root {
+        --col-ai-pane: 380px;
+      }
+      .ai-pane {
+        position: fixed;
+        top: 84px;          /* topbar 56 + status 28 — same as docked compose */
+        right: 0;
+        bottom: 0;
+        width: var(--col-ai-pane);
+        max-width: 80vw;
+        background: var(--surface);
+        border-left: 1px solid var(--border);
+        border-top: 1px solid var(--border);
+        box-shadow: -4px 0 16px rgba(15, 23, 42, 0.08);
+        display: none;
+        flex-direction: column;
+        z-index: 60;
+      }
+      .ai-pane.open { display: flex; }
+      .ai-pane-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--border);
+        background: var(--surface-muted, var(--surface));
+      }
+      .ai-pane-head h3 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      .ai-pane-subject {
+        padding: 6px 14px 8px;
+        font-size: 12px;
+        color: var(--text-muted);
+        border-bottom: 1px solid var(--border);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .ai-pane-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--border);
+      }
+      .ai-pane-actions .btn {
+        flex: 1 1 100px;
+        min-width: 90px;
+      }
+      .ai-pane-body {
+        flex: 1 1 auto;
+        overflow-y: auto;
+        padding: 12px 14px;
+        font-size: 13px;
+        line-height: 1.65;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      .ai-pane-body.loading { color: var(--text-muted); font-style: italic; }
+      .ai-pane-body.error { color: var(--danger); }
+      .ai-pane-body .ai-section + .ai-section { margin-top: 16px; }
+      .ai-pane-body .ai-section-title {
+        margin: 0 0 6px;
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--primary);
+        letter-spacing: 0.3px;
+      }
+      body.ai-pane-active .layout {
+        margin-right: var(--col-ai-pane);
+      }
+      body.ai-pane-active .layout > .splitter[data-splitter="prompts"],
+      body.ai-pane-active .layout > .prompts {
+        display: none;
+      }
       .close-confirm {
         position: absolute;
         inset: 0;
@@ -4197,6 +4278,21 @@
         </div>
       </div>
     </div>
+
+    <!-- AI side pane for the reading view -->
+    <aside class="ai-pane" id="ai_pane" aria-hidden="true">
+      <div class="ai-pane-head">
+        <h3>✨ AI 处理</h3>
+        <button class="close-x" onclick="closeAiPane()" title="关闭">×</button>
+      </div>
+      <div class="ai-pane-subject" id="ai_pane_subject"></div>
+      <div class="ai-pane-actions">
+        <button class="btn" id="btn_ai_summary" onclick="runAiSummary()">📝 AI 总结</button>
+        <button class="btn" id="btn_ai_reply" onclick="runAiReply()">↩ AI 回复</button>
+        <button class="btn" id="btn_ai_translate" onclick="runAiTranslate()">🌐 AI 翻译</button>
+      </div>
+      <div class="ai-pane-body" id="ai_pane_body">选择上方按钮，开始 AI 处理当前邮件。</div>
+    </aside>
 
     <script>
       // ============== folder definition ==============
@@ -10194,6 +10290,9 @@
 
       // ============== detail ==============
       function renderDetail(item) {
+        // Keep the AI pane in sync with whatever email is on screen.
+        // A null `item` clears the detail, so the pane closes too.
+        try { syncAiPaneForItem(item); } catch (_) {}
         const root = $("detail");
         if (!item) {
           root.innerHTML = `
@@ -10327,6 +10426,7 @@
                 <button class="btn btn-primary" data-act="reply">↩ 回复</button>
                 ${showReplyAll ? '<button class="btn" data-act="reply_all" title="把所有收件人/抄送的人一起放入回复的收件人">全部回复</button>' : ""}
                 <button class="btn" data-act="forward" title="${t("转发此邮件")}">${t("➡ 转发")}</button>
+                <button class="btn" data-act="ai" title="打开 AI 处理侧栏（总结 / 回复 / 翻译）">✨ AI 处理</button>
                 <button class="${importantBtnCls}" data-act="important">${importantLabel}</button>
                 ${handledBtnHtml}
                 <button class="btn" data-act="pin">${pinLabel}</button>
@@ -10468,6 +10568,8 @@
             btn.onclick = () => replyAllToEmail(item);
           } else if (act === "forward") {
             btn.onclick = () => forwardEmail(item);
+          } else if (act === "ai") {
+            btn.onclick = () => openAiPane(item);
           } else if (act === "important") {
             btn.onclick = () => toggleImportant(item);
           } else if (act === "handled") {
@@ -10622,6 +10724,7 @@
                 <button class="btn btn-primary" id="btn_reply">↩ 回复</button>
                 ${showReplyAll ? '<button class="btn" id="btn_reply_all" title="把所有收件人/抄送的人一起放入回复的收件人">全部回复</button>' : ""}
                 <button class="btn" id="btn_forward" title="${t("转发此邮件")}">${t("➡ 转发")}</button>
+                <button class="btn" id="btn_ai" title="打开 AI 处理侧栏（总结 / 回复 / 翻译）">✨ AI 处理</button>
                 <button class="${importantBtnCls}" id="btn_important">${importantLabel}</button>
                 ${handledBtnHtml}
                 <button class="btn" id="btn_pin">${pinLabel}</button>
@@ -10667,6 +10770,8 @@
         if (btnAll) btnAll.onclick = () => replyAllToEmail(item);
         const btnFwd = $("btn_forward");
         if (btnFwd) btnFwd.onclick = () => forwardEmail(item);
+        const btnAi = $("btn_ai");
+        if (btnAi) btnAi.onclick = () => openAiPane(item);
         wireAddressToggles(root);
         $("btn_important").onclick = () => toggleImportant(item);
         const handledBtn = $("btn_handled");
@@ -12700,6 +12805,156 @@
         }, 50);
       }
 
+      // -------- AI side pane (reading-view companion) --------
+      // Opens from the right edge with 总结 / 回复 / 翻译 buttons. The
+      // target email is tracked here so a click from one email and a
+      // slow LLM response that finishes after the user clicks another
+      // email don't cross-contaminate (token + id guard, same pattern
+      // as _replySummaryToken below).
+      let AI_PANE_ITEM = null;
+      let AI_PANE_TOKEN = 0;
+
+      function _aiPaneOtherDocksClose() {
+        // Mutually exclusive with the compose dock — both anchor to the
+        // right edge via the same layout margin. If compose is docked,
+        // undock it first so its CSS margin doesn't double-reserve.
+        const compose = $("compose_window");
+        if (compose && compose.classList.contains("docked")) {
+          try { toggleComposeDock(); } catch (_) {}
+        }
+      }
+
+      function openAiPane(item) {
+        if (!item || !item.id) return;
+        _aiPaneOtherDocksClose();
+        AI_PANE_ITEM = item;
+        const pane = $("ai_pane");
+        if (!pane) return;
+        pane.classList.add("open");
+        pane.setAttribute("aria-hidden", "false");
+        document.body.classList.add("ai-pane-active");
+        const sub = $("ai_pane_subject");
+        if (sub) sub.textContent = `当前邮件：${item.subject || "(无主题)"}`;
+        const bodyEl = $("ai_pane_body");
+        if (bodyEl) {
+          bodyEl.className = "ai-pane-body";
+          bodyEl.textContent = "选择上方按钮，开始 AI 处理当前邮件。";
+        }
+        AI_PANE_TOKEN++; // invalidates any in-flight fetch from a prior email
+      }
+
+      function closeAiPane() {
+        AI_PANE_ITEM = null;
+        AI_PANE_TOKEN++;
+        const pane = $("ai_pane");
+        if (pane) {
+          pane.classList.remove("open");
+          pane.setAttribute("aria-hidden", "true");
+        }
+        document.body.classList.remove("ai-pane-active");
+      }
+
+      // Called by renderDetail so an open pane follows the user's email
+      // selection (updates its target) instead of pinning to a stale one.
+      // `item` may be null when the detail is cleared — close the pane.
+      function syncAiPaneForItem(item) {
+        const pane = $("ai_pane");
+        if (!pane || !pane.classList.contains("open")) return;
+        if (!item || !item.id) {
+          closeAiPane();
+          return;
+        }
+        if (AI_PANE_ITEM && item.id === AI_PANE_ITEM.id) {
+          // Same email — refresh the object reference so a stale body
+          // snapshot doesn't bleed through to a later LLM call.
+          AI_PANE_ITEM = item;
+          return;
+        }
+        AI_PANE_ITEM = item;
+        AI_PANE_TOKEN++;
+        const sub = $("ai_pane_subject");
+        if (sub) sub.textContent = `当前邮件：${item.subject || "(无主题)"}`;
+        const bodyEl = $("ai_pane_body");
+        if (bodyEl) {
+          bodyEl.className = "ai-pane-body";
+          bodyEl.textContent = "已切换到新邮件，点击上方按钮开始 AI 处理。";
+        }
+      }
+
+      async function runAiSummary() {
+        const item = AI_PANE_ITEM;
+        if (!item || !item.id) return;
+        const bodyEl = $("ai_pane_body");
+        if (!bodyEl) return;
+        const token = ++AI_PANE_TOKEN;
+        const emailId = item.id;
+        bodyEl.className = "ai-pane-body loading";
+        bodyEl.textContent = "正在生成 AI 总结…";
+        try {
+          const res = await api(
+            `/api/emails/${encodeURIComponent(emailId)}/ai-summary`
+          );
+          if (token !== AI_PANE_TOKEN || !AI_PANE_ITEM || AI_PANE_ITEM.id !== emailId) return;
+          bodyEl.className = "ai-pane-body";
+          bodyEl.textContent = res.summary || "(模型未返回摘要)";
+        } catch (err) {
+          if (token !== AI_PANE_TOKEN) return;
+          bodyEl.className = "ai-pane-body error";
+          bodyEl.textContent = "AI 总结失败：" + (err && err.message ? err.message : err);
+        }
+      }
+
+      function runAiReply() {
+        const item = AI_PANE_ITEM;
+        if (!item || !item.id) return;
+        // Reuse the existing reply flow — opens the compose window
+        // populated with recipient + quoted body + auto-reply panel.
+        try { replyToEmail(item); } catch (err) {
+          const bodyEl = $("ai_pane_body");
+          if (bodyEl) {
+            bodyEl.className = "ai-pane-body error";
+            bodyEl.textContent = "打开回复窗口失败：" + (err && err.message ? err.message : err);
+          }
+        }
+      }
+
+      async function runAiTranslate() {
+        const item = AI_PANE_ITEM;
+        if (!item || !item.id) return;
+        const bodyEl = $("ai_pane_body");
+        if (!bodyEl) return;
+        const token = ++AI_PANE_TOKEN;
+        const emailId = item.id;
+        bodyEl.className = "ai-pane-body loading";
+        bodyEl.textContent = "正在生成 AI 翻译 + 摘要…（翻译整封邮件通常比摘要慢）";
+        try {
+          const res = await api(
+            `/api/emails/${encodeURIComponent(emailId)}/ai-translate`
+          );
+          if (token !== AI_PANE_TOKEN || !AI_PANE_ITEM || AI_PANE_ITEM.id !== emailId) return;
+          bodyEl.className = "ai-pane-body";
+          const summary = res.summary || "";
+          const translation = res.translation || "";
+          bodyEl.innerHTML = `
+            ${summary ? `
+              <div class="ai-section">
+                <div class="ai-section-title">中文摘要</div>
+                <div>${escapeHtml(summary)}</div>
+              </div>` : ""}
+            ${translation ? `
+              <div class="ai-section">
+                <div class="ai-section-title">中文翻译</div>
+                <div>${escapeHtml(translation)}</div>
+              </div>` : ""}
+            ${!summary && !translation ? "(模型未返回有效内容)" : ""}
+          `;
+        } catch (err) {
+          if (token !== AI_PANE_TOKEN) return;
+          bodyEl.className = "ai-pane-body error";
+          bodyEl.textContent = "AI 翻译失败：" + (err && err.message ? err.message : err);
+        }
+      }
+
       // Tracks the latest reply-summary fetch so a quick reply→close→reply
       // sequence doesn't paint a stale summary into the new compose window.
       let _replySummaryToken = 0;
@@ -14057,6 +14312,16 @@
         const docked = isComposeDocked();
         const open = win.classList.contains("open");
         win.classList.toggle("docked", docked);
+        // Mutual exclusion with the AI pane — both anchor on the right.
+        // If compose is becoming visibly docked, hide the AI pane so the
+        // layout margin isn't contested.
+        if (docked && open) {
+          try {
+            if ($("ai_pane") && $("ai_pane").classList.contains("open")) {
+              closeAiPane();
+            }
+          } catch (_) {}
+        }
         // The layout only needs to shrink when the dock is actually visible.
         document.body.classList.toggle("compose-docked-active", docked && open);
         // Any inline left/top from a previous drag would override the docked

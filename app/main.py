@@ -66,6 +66,8 @@ from app.models import (
     ReplyGenerationRequest,
     ReplyGenerationResult,
     ReplySummaryResult,
+    AiSummaryResult,
+    AiTranslateResult,
     ConfigPayload,
     DraftPayload,
     DraftRecord,
@@ -234,6 +236,8 @@ from app.services.spam_filter import (
     is_api_key_configured,
     is_predominantly_english,
     summarize_email_for_reply,
+    summarize_email_zh,
+    translate_email_to_zh,
 )
 
 MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
@@ -2216,6 +2220,59 @@ def get_reply_summary(
     except RuntimeError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
     return ReplySummaryResult(is_english=True, summary=summary)
+
+
+@app.get(
+    "/api/emails/{email_id}/ai-summary",
+    response_model=AiSummaryResult,
+)
+def get_ai_summary(
+    email_id: str, user: User = Depends(current_user)
+) -> AiSummaryResult:
+    """Reading-view AI 侧栏「AI 总结」: short Chinese summary of any email
+    (language-agnostic — unlike `/reply-summary` which is English-only and
+    reply-flow specific)."""
+    target = get_email(email_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="邮件不存在。")
+    _assert_record_belongs_to_user(target, user)
+    try:
+        summary = summarize_email_zh(
+            from_email=target.get("from_email") or "",
+            subject=target.get("subject") or "",
+            body=target.get("body") or "",
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    if not summary:
+        raise HTTPException(status_code=502, detail="模型未返回摘要，请重试。")
+    return AiSummaryResult(summary=summary)
+
+
+@app.get(
+    "/api/emails/{email_id}/ai-translate",
+    response_model=AiTranslateResult,
+)
+def get_ai_translate(
+    email_id: str, user: User = Depends(current_user)
+) -> AiTranslateResult:
+    """Reading-view AI 侧栏「AI 翻译」: full Chinese translation + short
+    Chinese summary in one LLM call."""
+    target = get_email(email_id)
+    if target is None:
+        raise HTTPException(status_code=404, detail="邮件不存在。")
+    _assert_record_belongs_to_user(target, user)
+    try:
+        translation, summary = translate_email_to_zh(
+            from_email=target.get("from_email") or "",
+            subject=target.get("subject") or "",
+            body=target.get("body") or "",
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    if not translation and not summary:
+        raise HTTPException(status_code=502, detail="模型未返回有效内容，请重试。")
+    return AiTranslateResult(translation=translation, summary=summary)
 
 
 @app.post("/api/compose-draft", response_model=ComposeDraftResult)
