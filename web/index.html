@@ -10718,6 +10718,21 @@
         const importantNote = importantCount
           ? `<div><span class="label">重要标记:</span>${importantCount} / ${items.length} 封</div>`
           : "";
+        // Thread-wide 已处理 at the top header. When a reply pulls an inbox
+        // email into a merged thread, the single-email toolbar (with its
+        // 已处理 button) disappears — the user then has to scroll into each
+        // per-card toolbar to clear 重要. Surface a single thread-wide
+        // button here so one click handles the whole thread. Counts only
+        // pending-important INBOUND members (sent records have no
+        // important/handled flags). The button wires into toggleHandled's
+        // existing __merged branch which already batches correctly.
+        const pendingMembers = items.filter(
+          (x) =>
+            x && x.__record_type !== "sent" && !!x.important && !x.handled
+        );
+        const threadHandledBtn = pendingMembers.length > 0
+          ? `<button class="btn" id="btn_thread_handled" title="将本线程所有待处理的「重要」邮件标为已处理">${t("✓ 已处理")}${pendingMembers.length > 1 ? ` (${pendingMembers.length})` : ""}</button>`
+          : "";
         root.innerHTML = `
           <div class="detail-header">
             <div class="detail-header-main">
@@ -10729,12 +10744,22 @@
                 <div><span class="label">说明:</span>下方按时间倒序展示同源邮件，每封均可独立操作</div>
               </div>
             </div>
+            ${threadHandledBtn
+              ? `<div class="detail-header-actions">${threadHandledBtn}</div>`
+              : ""}
           </div>
           <div class="thread-stack">
             <p class="thread-stack-note">最新处理的邮件在最上方。</p>
             ${items.map((x) => renderMergedMailCard(x)).join("")}
           </div>
         `;
+        // Wire up the thread-level button, if rendered. Uses the latest
+        // `fullMerged` wrapper so toggleHandled sees fresh rollups +
+        // __threadItems, not a stale pre-update reference.
+        const threadBtn = $("btn_thread_handled");
+        if (threadBtn) {
+          threadBtn.onclick = () => toggleHandled(fullMerged || merged);
+        }
         // Wire up each card after the DOM exists.
         const sections = root.querySelectorAll(".thread-stack .thread-mail");
         sections.forEach((sec) => {
