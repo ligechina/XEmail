@@ -2856,6 +2856,79 @@
         outline: none;
         border-color: var(--primary);
       }
+      /* "参考已回复" popover — a floating panel anchored to the right of
+         the compose window, offering the user's recent auto-reply intents
+         for one-click re-use. Positioned via JS (compose window can be
+         dragged/resized), so left/top/max-height come from inline style. */
+      .reply-history-pane {
+        position: fixed;
+        display: none;
+        flex-direction: column;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        box-shadow: 0 8px 28px rgba(15, 23, 42, 0.18);
+        width: 280px;
+        z-index: 120; /* above .compose-window (100) */
+        overflow: hidden;
+      }
+      .reply-history-pane.open { display: flex; }
+      .reply-history-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 8px 12px;
+        border-bottom: 1px solid var(--border);
+        background: var(--surface-muted, var(--surface));
+      }
+      .reply-history-head h4 {
+        margin: 0;
+        font-size: 13px;
+        font-weight: 600;
+      }
+      .reply-history-list {
+        flex: 1 1 auto;
+        overflow-y: auto;
+        padding: 6px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+      .reply-history-item {
+        text-align: left;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 8px 10px;
+        cursor: pointer;
+        font: inherit;
+        color: var(--text);
+        width: 100%;
+      }
+      .reply-history-item:hover {
+        background: var(--primary-soft, rgba(37, 99, 235, 0.08));
+        border-color: var(--primary);
+      }
+      .reply-history-text {
+        font-size: 12.5px;
+        line-height: 1.5;
+        white-space: pre-wrap;
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+      }
+      .reply-history-time {
+        font-size: 11px;
+        color: var(--text-muted);
+        margin-top: 4px;
+      }
+      .reply-history-empty {
+        padding: 16px;
+        color: var(--text-muted);
+        font-size: 12.5px;
+        text-align: center;
+      }
       .modal-head {
         padding: 14px 18px;
         border-bottom: 1px solid var(--border);
@@ -4150,6 +4223,15 @@
               <option value="en">英文</option>
             </select>
             <button
+              class="btn"
+              id="btn_reply_history"
+              type="button"
+              onclick="openReplyHistoryPane()"
+              title="查看最近用过的回复意图，点击一条即可填入"
+            >
+              📝 参考已回复
+            </button>
+            <button
               class="btn btn-primary"
               id="btn_auto_reply"
               type="button"
@@ -4292,6 +4374,18 @@
         <button class="btn" id="btn_ai_translate" onclick="runAiTranslate()">🌐 AI 翻译</button>
       </div>
       <div class="ai-pane-body" id="ai_pane_body">选择上方按钮，开始 AI 处理当前邮件。</div>
+    </aside>
+
+    <!-- 参考已回复 popover — anchored to the compose window's right (or
+         left, if there's no room) and populated from localStorage with the
+         user's most recent auto-reply intents. Click an item → fills the
+         intent textarea. Owned by the compose window; closes with it. -->
+    <aside class="reply-history-pane" id="reply_history_pane" aria-hidden="true">
+      <div class="reply-history-head">
+        <h4>📝 最近用过的回复意图</h4>
+        <button class="close-x" type="button" onclick="closeReplyHistoryPane()" title="关闭">×</button>
+      </div>
+      <div class="reply-history-list" id="reply_history_list"></div>
     </aside>
 
     <script>
@@ -13111,6 +13205,168 @@
       // original email + the active account's signature, then splices the
       // result into the compose body in place of whatever's above the
       //「-------- 原邮件 --------」block (so the quoted original is preserved).
+      // -------- 参考已回复 (auto-reply intent history) --------
+      // Persists the user's successfully-used auto-reply intents into
+      // localStorage so the next reply can start from a past intent
+      // with one click. Cap 10, most-recent-first, de-duped on exact
+      // trimmed text.
+      const AR_HISTORY_KEY = "xemail.autoReplyIntentHistory.v1";
+      const AR_HISTORY_MAX = 10;
+
+      function loadAutoReplyHistory() {
+        try {
+          const raw = localStorage.getItem(AR_HISTORY_KEY);
+          if (!raw) return [];
+          const arr = JSON.parse(raw);
+          return Array.isArray(arr)
+            ? arr.filter((x) => x && typeof x.text === "string")
+            : [];
+        } catch (_) {
+          return [];
+        }
+      }
+
+      function _saveAutoReplyHistory(arr) {
+        try {
+          localStorage.setItem(AR_HISTORY_KEY, JSON.stringify(arr));
+        } catch (_) {}
+      }
+
+      function pushAutoReplyHistory(text) {
+        const t = (text || "").trim();
+        if (!t) return;
+        const arr = loadAutoReplyHistory();
+        const filtered = arr.filter((x) => (x.text || "") !== t);
+        filtered.unshift({ text: t, savedAt: new Date().toISOString() });
+        while (filtered.length > AR_HISTORY_MAX) filtered.pop();
+        _saveAutoReplyHistory(filtered);
+      }
+
+      function _formatHistoryTime(iso) {
+        if (!iso) return "";
+        const d = new Date(iso);
+        if (isNaN(d.getTime())) return "";
+        const today = new Date();
+        const sameDay =
+          d.getFullYear() === today.getFullYear() &&
+          d.getMonth() === today.getMonth() &&
+          d.getDate() === today.getDate();
+        const pad = (n) => String(n).padStart(2, "0");
+        const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        if (sameDay) return `今天 ${hm}`;
+        return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+      }
+
+      // Dismiss on Escape or click-outside. Wired once; cheap to keep live
+      // because both handlers short-circuit when the pane isn't open.
+      function _onReplyHistoryOutside(e) {
+        const pane = $("reply_history_pane");
+        if (!pane || !pane.classList.contains("open")) return;
+        if (pane.contains(e.target)) return;
+        // Clicking the "参考已回复" button itself must not immediately
+        // re-close what the click just opened.
+        const btn = $("btn_reply_history");
+        if (btn && btn.contains(e.target)) return;
+        closeReplyHistoryPane();
+      }
+      function _onReplyHistoryEscape(e) {
+        if (e.key !== "Escape") return;
+        const pane = $("reply_history_pane");
+        if (!pane || !pane.classList.contains("open")) return;
+        closeReplyHistoryPane();
+      }
+      document.addEventListener("mousedown", _onReplyHistoryOutside);
+      document.addEventListener("keydown", _onReplyHistoryEscape);
+
+      function openReplyHistoryPane() {
+        const pane = $("reply_history_pane");
+        const list = $("reply_history_list");
+        if (!pane || !list) return;
+        const items = loadAutoReplyHistory();
+        if (!items.length) {
+          list.innerHTML = `<div class="reply-history-empty">还没有历史回复意图。<br>生成一次回复后，意图会被保存到这里。</div>`;
+        } else {
+          list.innerHTML = items
+            .map(
+              (it, i) => `
+            <button type="button" class="reply-history-item" data-idx="${i}" title="${escapeHtml(it.text)}">
+              <div class="reply-history-text">${escapeHtml(it.text)}</div>
+              <div class="reply-history-time">${escapeHtml(_formatHistoryTime(it.savedAt))}</div>
+            </button>`
+            )
+            .join("");
+          list.querySelectorAll(".reply-history-item").forEach((btn) => {
+            btn.onclick = () =>
+              pickReplyHistoryItem(parseInt(btn.dataset.idx, 10));
+          });
+        }
+        pane.classList.add("open");
+        pane.setAttribute("aria-hidden", "false");
+        _positionReplyHistoryPane();
+      }
+
+      function closeReplyHistoryPane() {
+        const pane = $("reply_history_pane");
+        if (!pane) return;
+        pane.classList.remove("open");
+        pane.setAttribute("aria-hidden", "true");
+      }
+
+      function pickReplyHistoryItem(idx) {
+        const items = loadAutoReplyHistory();
+        const it = items[idx];
+        if (!it) return;
+        const intentEl = $("auto_reply_intent");
+        if (intentEl) {
+          intentEl.value = it.text;
+          intentEl.focus();
+          try {
+            intentEl.setSelectionRange(it.text.length, it.text.length);
+          } catch (_) {}
+        }
+        closeReplyHistoryPane();
+      }
+
+      // Anchors the popover to the compose window. Prefers the right
+      // side; if there's no room (compose is docked right, viewport is
+      // narrow), falls back to the left; else overlays near compose's
+      // right edge. Called on open AND on any compose geometry change
+      // (drag, native resize, viewport resize).
+      function _positionReplyHistoryPane() {
+        const pane = $("reply_history_pane");
+        const compose = $("compose_window");
+        if (!pane || !compose || !pane.classList.contains("open")) return;
+        if (!compose.classList.contains("open")) {
+          // Compose closed → the popover shouldn't be floating anywhere.
+          closeReplyHistoryPane();
+          return;
+        }
+        const rect = compose.getBoundingClientRect();
+        const gap = 8;
+        const paneW = 280;
+        const roomRight = window.innerWidth - rect.right;
+        const roomLeft = rect.left;
+        let left;
+        if (roomRight >= paneW + gap) {
+          left = rect.right + gap;
+        } else if (roomLeft >= paneW + gap) {
+          left = rect.left - paneW - gap;
+        } else {
+          left = Math.max(8, window.innerWidth - paneW - 8);
+        }
+        const top = Math.max(
+          8,
+          Math.min(rect.top, window.innerHeight - 240)
+        );
+        pane.style.left = left + "px";
+        pane.style.top = top + "px";
+        const maxH = Math.max(
+          220,
+          Math.min(rect.height, window.innerHeight - top - 16)
+        );
+        pane.style.maxHeight = maxH + "px";
+      }
+
       async function generateAutoReply() {
         if (!replyingToInboxId) {
           setStatus("仅在回复邮件时可用", "error");
@@ -13155,6 +13411,9 @@
           }
           if (noteEl) noteEl.textContent = t("已生成。请检查后再点「发送」。");
           setStatus("已生成回复草稿", "success");
+          // Only persist intents that actually produced a reply — avoids
+          // saving typos / abandoned drafts the user never finished.
+          try { pushAutoReplyHistory(intent); } catch (_) {}
         } catch (err) {
           if (noteEl) noteEl.textContent = "";
           setStatus(err.message, "error");
@@ -13396,6 +13655,9 @@
         replyingToInboxId = null;
         // Restore full-width layout when the dock disappears.
         document.body.classList.remove("compose-docked-active");
+        // The reply-history popover is anchored to this window — nowhere
+        // to anchor to once it's gone.
+        try { closeReplyHistoryPane(); } catch (_) {}
       }
 
       function isComposeDirty() {
@@ -13973,6 +14235,9 @@
           .querySelectorAll(".move-menu-list.open")
           .forEach((m) => m.classList.remove("open"));
         closeAttachContextMenu();
+        // Compose might re-flow; keep the reply-history popover stuck
+        // to its edge instead of hanging in empty space.
+        try { _positionReplyHistoryPane(); } catch (_) {}
       });
       window.addEventListener(
         "scroll",
@@ -14382,6 +14647,8 @@
           ny = Math.max(minTop, Math.min(maxTop, ny));
           win.style.left = nx + "px";
           win.style.top = ny + "px";
+          // Keep the reply-history popover anchored to the compose window.
+          try { _positionReplyHistoryPane(); } catch (_) {}
         });
 
         window.addEventListener("mouseup", () => {
@@ -14389,6 +14656,18 @@
           dragging = false;
           document.body.style.userSelect = "";
         });
+
+        // Native CSS `resize: both` on .compose-window updates width/height
+        // via inline style — no DOM mutation, no mouse listener catches it.
+        // A ResizeObserver does, and keeps the reply-history popover
+        // sticking to the window's current right edge.
+        if (typeof ResizeObserver !== "undefined") {
+          try {
+            new ResizeObserver(() => {
+              try { _positionReplyHistoryPane(); } catch (_) {}
+            }).observe(win);
+          } catch (_) {}
+        }
       }
 
       // init
