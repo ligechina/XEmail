@@ -136,6 +136,7 @@ from app.services.email_client import (
     imap_set_flags,
     repair_email_received_times,
     receive_emails,
+    receive_emails_all_inbound,
     send_email,
 )
 from app.services import task_registry
@@ -186,6 +187,7 @@ from app.storage import (
     list_experiences_for_account,
     list_fixed_rules_for_account,
     list_known_imap_uids,
+    list_known_imap_uids_by_mailbox,
     list_prompts_for_account,
     list_sent_for_account,
     list_users,
@@ -2919,7 +2921,9 @@ def start_receive_task(
         days = int(sync_cfg.get("fetch_days") or SyncSettings().fetch_days)
     ctx = _classification_context(active_id)
     sync_state = get_account_sync_state(active_id)
-    known_uids = list_known_imap_uids(active_id)
+    # Per-mailbox UID partition. A flat set would collide
+    # Junk-UID-42 with INBOX-UID-42 — see list_known_imap_uids_by_mailbox.
+    known_uids_by_mailbox = list_known_imap_uids_by_mailbox(active_id)
 
     task = task_registry.create_task(
         kind="receive", owner=user.id, label="收取邮件",
@@ -3022,21 +3026,24 @@ def start_receive_task(
                 cum_stored=state["cum_stored"],
             )
 
-        records, sync_meta = receive_emails(
+        records, sync_metas = receive_emails_all_inbound(
             settings=settings, days=days,
             on_progress=on_progress, on_batch_ready=persist_batch,
-            batch_size=10, sync_state=sync_state, known_uids=known_uids,
+            batch_size=10, sync_state=sync_state,
+            known_uids_by_mailbox=known_uids_by_mailbox,
             on_yield=control.check, **ctx,
         )
 
         # Final sync_meta application (matches original stream endpoint's
-        # after-loop bump).
-        sm = sync_meta or {}
-        if sm.get("mailbox") and sm.get("uidvalidity") and sm.get("last_uid"):
-            update_account_sync_state_entry(
-                active_id, sm["mailbox"], sm["uidvalidity"],
-                sm["last_uid"], sm.get("fetch_days_at", ""),
-            )
+        # after-loop bump). receive_emails_all_inbound returns one meta
+        # per mailbox swept — persist each so incremental fetches stay
+        # scoped per-mailbox.
+        for sm in (sync_metas or []):
+            if sm.get("mailbox") and sm.get("uidvalidity") and sm.get("last_uid"):
+                update_account_sync_state_entry(
+                    active_id, sm["mailbox"], sm["uidvalidity"],
+                    sm["last_uid"], sm.get("fetch_days_at", ""),
+                )
         task_registry.set_progress(task.id, phase="done")
         return {
             "fetched": state["cum_fetched"],
@@ -4738,18 +4745,17 @@ def receive_mail(
 
     ctx = _classification_context(active_id)
     sync_state = get_account_sync_state(active_id)
-    # UIDs we've already stored for this account — receive_emails uses this
-    # to skip mail it would otherwise redownload + reclassify, mainly in
-    # widened-window fetches (see receive_emails docstring, "Known-UID skip").
-    # Indexed SQL query, no need to load body_html for every stored email.
-    known_uids = list_known_imap_uids(active_id)
+    # Per-mailbox UID partition — see list_known_imap_uids_by_mailbox:
+    # UIDs are per-mailbox on the IMAP side, so a flat per-account set
+    # drops mail when INBOX and Junk happen to share UID numbers.
+    known_uids_by_mailbox = list_known_imap_uids_by_mailbox(active_id)
 
     try:
-        fetched, sync_meta = receive_emails(
+        fetched, sync_metas = receive_emails_all_inbound(
             settings=settings,
             days=days,
             sync_state=sync_state,
-            known_uids=known_uids,
+            known_uids_by_mailbox=known_uids_by_mailbox,
             **ctx,
         )
     except Exception as exc:
@@ -4783,15 +4789,17 @@ def receive_mail(
     # Bulk upsert in one transaction — only this account's rows are touched;
     # other accounts' emails are never read or rewritten.
     upsert_emails(finalized)
-    # Bump the watermark so the next click only fetches UIDs newer than this.
-    if sync_meta.get("mailbox") and sync_meta.get("uidvalidity") and sync_meta.get("last_uid"):
-        update_account_sync_state_entry(
-            active_id,
-            sync_meta["mailbox"],
-            sync_meta["uidvalidity"],
-            sync_meta["last_uid"],
-            sync_meta.get("fetch_days_at", ""),
-        )
+    # Bump the watermark (one entry per mailbox we swept) so the next
+    # click only fetches UIDs newer than this in each mailbox.
+    for sm in (sync_metas or []):
+        if sm.get("mailbox") and sm.get("uidvalidity") and sm.get("last_uid"):
+            update_account_sync_state_entry(
+                active_id,
+                sm["mailbox"],
+                sm["uidvalidity"],
+                sm["last_uid"],
+                sm.get("fetch_days_at", ""),
+            )
     return ReceiveResult(status="ok", fetched=len(fetched), stored=stored)
 
 
@@ -4821,9 +4829,8 @@ def receive_mail_stream(
         days = int(sync_cfg.get("fetch_days") or SyncSettings().fetch_days)
     ctx = _classification_context(active_id)
     sync_state = get_account_sync_state(active_id)
-    # See /api/receive for why we collect this — saves the streaming flow
-    # from re-FETCHing + re-classifying mail already in the local store.
-    known_uids = list_known_imap_uids(active_id)
+    # Per-mailbox UID partition — see list_known_imap_uids_by_mailbox.
+    known_uids_by_mailbox = list_known_imap_uids_by_mailbox(active_id)
 
     # Inter-thread channel. receive_emails runs in a worker thread; the
     # generator (running in the request thread) drains events from this queue.
@@ -4831,7 +4838,7 @@ def receive_mail_stream(
     SENTINEL: Dict[str, Any] = {"__sentinel__": True}
     state: Dict[str, Any] = {
         "records": None,
-        "sync_meta": None,
+        "sync_metas": None,
         "error": None,
         "cum_fetched": 0,
         "cum_stored": 0,
@@ -4893,18 +4900,18 @@ def receive_mail_stream(
 
     def worker() -> None:
         try:
-            records, sync_meta = receive_emails(
+            records, sync_metas = receive_emails_all_inbound(
                 settings=settings,
                 days=days,
                 on_progress=progress,
                 on_batch_ready=persist_batch,
                 batch_size=10,
                 sync_state=sync_state,
-                known_uids=known_uids,
+                known_uids_by_mailbox=known_uids_by_mailbox,
                 **ctx,
             )
             state["records"] = records
-            state["sync_meta"] = sync_meta
+            state["sync_metas"] = sync_metas
         except Exception as exc:
             state["error"] = _humanize_email_error("收取邮件", exc)
         finally:
@@ -4930,20 +4937,21 @@ def receive_mail_stream(
         # All persistence happened batch-by-batch inside persist_batch().
         # The final sync_meta may differ slightly from the last batch's
         # (covers the leftover partial flush) — apply it once more so the
-        # watermark exactly matches the highest UID we saw.
-        sync_meta = state.get("sync_meta") or {}
-        if (
-            sync_meta.get("mailbox")
-            and sync_meta.get("uidvalidity")
-            and sync_meta.get("last_uid")
-        ):
-            update_account_sync_state_entry(
-                active_id,
-                sync_meta["mailbox"],
-                sync_meta["uidvalidity"],
-                sync_meta["last_uid"],
-                sync_meta.get("fetch_days_at", ""),
-            )
+        # watermark exactly matches the highest UID we saw. One entry per
+        # mailbox we swept.
+        for sm in (state.get("sync_metas") or []):
+            if (
+                sm.get("mailbox")
+                and sm.get("uidvalidity")
+                and sm.get("last_uid")
+            ):
+                update_account_sync_state_entry(
+                    active_id,
+                    sm["mailbox"],
+                    sm["uidvalidity"],
+                    sm["last_uid"],
+                    sm.get("fetch_days_at", ""),
+                )
         yield line(
             {
                 "type": "saved",

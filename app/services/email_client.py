@@ -361,6 +361,7 @@ def receive_emails(
     batch_size: int = 10,
     known_uids: Optional[set] = None,
     on_yield=None,
+    mailbox: Optional[str] = None,
 ) -> Tuple[List[Dict], Dict[str, str]]:
     """Fetch emails received in the last `days` days, deduplicated against
     what we already have. Returns `(records, sync_meta)` where `sync_meta`
@@ -449,9 +450,21 @@ def receive_emails(
     try:
         mail.login(settings["sender_email"], settings["sender_password"])
         _send_imap_id(mail, settings)
-        selected_mailbox = _select_inbox(mail)
+        if mailbox:
+            # Caller specified a concrete mailbox (e.g. one of the
+            # junk/spam mailboxes discovered by `discover_inbound_mailboxes`).
+            # Honour it as-is so multi-mailbox sweeps hit every folder
+            # the user's provider auto-files inbound mail into.
+            if not _select_mailbox_by_name(mail, mailbox):
+                # Fall back to INBOX if the specific mailbox can't be
+                # opened — better to get the main inbox than fail hard.
+                selected_mailbox = _select_inbox(mail)
+            else:
+                selected_mailbox = mailbox
+        else:
+            selected_mailbox = _select_inbox(mail)
         current_uidvalidity = _read_uidvalidity(mail)
-        _notify({"type": "connected"})
+        _notify({"type": "connected", "mailbox": selected_mailbox})
 
         # Decide between incremental and initial fetch. Incremental requires:
         #   (a) we have a saved watermark for THIS mailbox,
@@ -1313,26 +1326,193 @@ def _format_imap_data(data) -> str:
     return " | ".join(chunks)
 
 
-def _parse_mailbox_names(mailboxes) -> List[str]:
+def _parse_mailbox_entries(mailboxes) -> List[Tuple[str, List[str]]]:
+    """Returns [(name, [flag, ...]), ...] from an IMAP LIST response.
+
+    A typical line looks like:
+        (\\HasNoChildren \\Junk) "/" "Junk"
+    We pull the flags from the leading parenthesised list and the name
+    from the trailing quoted string (or the last whitespace token when
+    the server doesn't quote). Flags are the SPECIAL-USE markers
+    callers need to pick out the server's own Junk / Trash / Sent
+    folders without relying on localised names."""
     if not mailboxes:
         return []
-
-    names: List[str] = []
+    out: List[Tuple[str, List[str]]] = []
     for raw in mailboxes:
         line = raw.decode(errors="replace") if isinstance(raw, bytes) else str(raw)
-
-        # Typical IMAP LIST response: () "/" "INBOX"
+        flags: List[str] = []
+        m_flags = re.match(r"\s*\(([^)]*)\)", line)
+        if m_flags:
+            flags = [f.strip() for f in m_flags.group(1).split() if f.strip()]
         match = re.search(r'"((?:[^"\\]|\\.)*)"\s*$', line)
         if match:
-            names.append(match.group(1).replace('\\"', '"'))
+            out.append((match.group(1).replace('\\"', '"'), flags))
             continue
-
-        # Fallback for uncommon non-quoted mailbox names.
         parts = line.rsplit(" ", 1)
         if len(parts) == 2:
-            names.append(parts[-1].strip())
+            out.append((parts[-1].strip(), flags))
+    return [(n, f) for n, f in out if n]
 
-    return [name for name in names if name]
+
+# Localised junk / spam / promotional mailbox names we've seen in the
+# wild. Matched case-insensitively against the final path segment so
+# "[Gmail]/Spam" matches on "spam". Keep this list conservative: over-
+# matching could pull Trash / Sent and cause duplicate inbound records.
+_SPAM_MAILBOX_ALIASES = {
+    "junk",
+    "spam",
+    "junk e-mail",
+    "junk email",
+    "junk mail",
+    "spam mail",
+    "bulk mail",
+    "垃圾邮件",
+    "广告邮件",
+    "订阅邮件",
+}
+
+
+def discover_inbound_mailboxes(settings: Dict) -> List[str]:
+    """Open a short-lived IMAP connection, LIST the account's mailboxes
+    and return the ones XEmail should sweep for inbound mail:
+      • INBOX (always first, so its classification runs first), AND
+      • Any mailbox tagged `\\Junk` (RFC 6154 SPECIAL-USE), AND
+      • Any mailbox whose basename matches a known Chinese/English
+        junk/spam/promotional alias (see `_SPAM_MAILBOX_ALIASES`).
+
+    Trash, Drafts and Sent are deliberately excluded — fetching them
+    would ingest the user's own outbound and already-deleted mail as
+    fresh inbound records. On LIST failure or a bare INBOX-only
+    provider, returns `["INBOX"]`.
+    """
+    if settings.get("imap_use_ssl", True):
+        mail = imaplib.IMAP4_SSL(settings["imap_host"], settings["imap_port"])
+    else:
+        mail = imaplib.IMAP4(settings["imap_host"], settings["imap_port"])
+    try:
+        mail.login(settings["sender_email"], settings["sender_password"])
+        _send_imap_id(mail, settings)
+        status, raw = mail.list()
+        entries = _parse_mailbox_entries(raw) if status == "OK" else []
+    except Exception as exc:
+        logger.warning("discover_inbound_mailboxes LIST failed: %s", exc)
+        entries = []
+    finally:
+        try:
+            mail.logout()
+        except Exception:
+            pass
+
+    # Start with INBOX. Use the server's own casing when visible so
+    # SELECT is byte-identical to what the server advertises.
+    result: List[str] = []
+    for name, _flags in entries:
+        if name.upper() == "INBOX":
+            result.append(name)
+            break
+    if not result:
+        result.append("INBOX")
+
+    # Then append junk/spam/promotional mailboxes by flag or alias.
+    for name, flags in entries:
+        if name in result:
+            continue
+        lower_flags = {f.lower().lstrip("\\") for f in flags}
+        is_junk_flag = "junk" in lower_flags
+        base = name.rsplit("/", 1)[-1].strip().lower()
+        if is_junk_flag or base in _SPAM_MAILBOX_ALIASES:
+            result.append(name)
+    return result
+
+
+def _parse_mailbox_names(mailboxes) -> List[str]:
+    """Back-compat helper: just the names, flags dropped."""
+    return [name for name, _flags in _parse_mailbox_entries(mailboxes)]
+
+
+def receive_emails_all_inbound(
+    settings: Dict,
+    days: int = 30,
+    system_prompt: Optional[str] = None,
+    user_prompts_with_targets: Optional[List[Dict]] = None,
+    fixed_rules: Optional[List[Dict]] = None,
+    available_folders: Optional[List[str]] = None,
+    field_config: Optional[Dict] = None,
+    owner_email: str = "",
+    on_progress=None,
+    sync_state: Optional[Dict[str, Dict[str, str]]] = None,
+    on_batch_ready: Optional[Any] = None,
+    batch_size: int = 10,
+    known_uids_by_mailbox: Optional[Dict[str, set]] = None,
+    on_yield=None,
+) -> Tuple[List[Dict], List[Dict]]:
+    """Wrapper around `receive_emails` that sweeps INBOX **plus** every
+    junk/spam/promotional mailbox the server advertises (RFC 6154
+    `\\Junk` SPECIAL-USE flag or a known-name match from
+    `_SPAM_MAILBOX_ALIASES` — covers 163/126 "垃圾邮件", QQ "Junk",
+    Gmail "[Gmail]/Spam", Outlook "Junk Email", etc.).
+
+    Why: without this, mail auto-filed by the provider into a non-INBOX
+    folder was never ingested — the single-mailbox `receive_emails`
+    SELECTs INBOX and SEARCHes only there. Users saw mail in the
+    webmail but XEmail couldn't pull it.
+
+    Returns `(all_records, per_mailbox_sync_metas)`. The caller
+    persists each `sync_meta` in `per_mailbox_sync_metas` via
+    `update_account_sync_state_entry`; that keeps incremental fetches
+    scoped per-mailbox.
+
+    Only INBOX failures abort the sweep. Secondary mailbox failures
+    (unavailable, permission denied, LIST didn't actually include a
+    SELECTable Junk) are logged and skipped so one flaky mailbox
+    doesn't block the rest."""
+    mailboxes = discover_inbound_mailboxes(settings)
+
+    all_records: List[Dict] = []
+    all_sync_metas: List[Dict] = []
+
+    for mb in mailboxes:
+        # Partition the known-UID set by mailbox. A flat per-account
+        # set would collide Junk-UID-42 with INBOX-UID-42 and drop one.
+        kuids: Optional[set] = None
+        if known_uids_by_mailbox is not None:
+            kuids = set(known_uids_by_mailbox.get(mb, set()))
+            if mb.upper() == "INBOX":
+                # Pre-multi-mailbox records have no `imap_mailbox` tag;
+                # they were all INBOX. Merge into INBOX's known-UID set.
+                kuids |= set(known_uids_by_mailbox.get("", set()))
+
+        try:
+            records, sync_meta = receive_emails(
+                settings=settings,
+                days=days,
+                system_prompt=system_prompt,
+                user_prompts_with_targets=user_prompts_with_targets,
+                fixed_rules=fixed_rules,
+                available_folders=available_folders,
+                field_config=field_config,
+                owner_email=owner_email,
+                on_progress=on_progress,
+                sync_state=sync_state,
+                on_batch_ready=on_batch_ready,
+                batch_size=batch_size,
+                known_uids=kuids,
+                on_yield=on_yield,
+                mailbox=mb,
+            )
+        except Exception as exc:
+            if mb.upper() == "INBOX":
+                raise
+            logger.warning(
+                "receive from secondary mailbox %r failed: %s", mb, exc
+            )
+            continue
+
+        all_records.extend(records)
+        all_sync_metas.append(sync_meta)
+
+    return all_records, all_sync_metas
 
 
 def _send_imap_id(mail: imaplib.IMAP4, settings: Dict) -> None:

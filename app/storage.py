@@ -1172,6 +1172,33 @@ def list_known_imap_uids(account_id: str) -> set:
     return {str(r[0]) for r in rows if r[0] is not None}
 
 
+def list_known_imap_uids_by_mailbox(account_id: str) -> Dict[str, set]:
+    """Like `list_known_imap_uids`, but grouped by the `imap_mailbox`
+    the email was fetched from. Needed by the multi-mailbox receive
+    flow: IMAP UIDs are per-mailbox, so Junk-UID-42 and INBOX-UID-42
+    are different emails. A flat per-account set collides them and
+    silently drops the second one at the SEARCH-skip stage, leaving
+    some mail permanently un-ingested.
+
+    Rows with a NULL/empty `imap_mailbox` (legacy data from before
+    multi-mailbox tagging) are returned under key "" — callers
+    typically merge that bucket into INBOX."""
+    if not account_id:
+        return {}
+    rows = _get_conn().execute(
+        "SELECT imap_mailbox, imap_uid FROM emails "
+        "WHERE account_id = ? AND imap_uid IS NOT NULL",
+        (account_id,),
+    )
+    out: Dict[str, set] = {}
+    for mb, uid in rows:
+        if uid is None:
+            continue
+        key = mb or ""
+        out.setdefault(key, set()).add(str(uid))
+    return out
+
+
 def upsert_emails(emails: List[Dict[str, Any]]) -> None:
     """Bulk upsert in one transaction. Prefer this over a Python loop around
     `upsert_email` when persisting a batch (e.g. after a receive cycle) —
