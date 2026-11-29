@@ -865,6 +865,51 @@
             </div>
             <div class="status-line" id="import_folders_status"></div>
           </div>
+
+          <div class="field full">
+            <label for="import_email_state_file">
+              email-state.json（邮件状态：已读 / 回复 / 删除 / 重要 / 置顶 / 已处理 / 分类 / 垃圾理由）
+            </label>
+            <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
+              按邮件头 <code>Message-ID</code> 对齐。同一邮箱在多设备间的状态迁移。
+              导入时<strong>覆盖</strong>本机状态(状态完全一致的自动跳过);本机找不到对应邮件的条目也会跳过。
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:6px;">
+              <input id="import_email_state_file" type="file" accept=".json,application/json" />
+              <button
+                class="btn"
+                type="button"
+                id="btn_import_email_state"
+                onclick="importEmailState()"
+              >
+                导入 email-state.json
+              </button>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-top:6px;">
+              <label for="export_email_state_days" style="font-size:12px;color:var(--text-muted);margin:0;">
+                只导出最近
+              </label>
+              <input
+                id="export_email_state_days"
+                type="number"
+                min="1"
+                max="3650"
+                placeholder="留空=全部"
+                style="width:90px;"
+              />
+              <span style="font-size:12px;color:var(--text-muted);">天内收到的邮件</span>
+              <button
+                class="btn btn-ghost"
+                type="button"
+                id="btn_export_email_state"
+                onclick="exportEmailState()"
+                title="下载本账号的 email-state.json"
+              >
+                ↓ 导出 email-state.json
+              </button>
+            </div>
+            <div class="status-line" id="import_email_state_status"></div>
+          </div>
         </div>
       </div>
 
@@ -1993,6 +2038,130 @@
           btn,
           statusEl,
         );
+      }
+
+      async function exportEmailState() {
+        const btn = $("btn_export_email_state");
+        const statusEl = $("import_email_state_status");
+        if (!editingId) {
+          statusEl.textContent = t("请先保存账号后再导出。");
+          statusEl.classList.add("error");
+          return;
+        }
+        const daysRaw = ($("export_email_state_days").value || "").trim();
+        const days = daysRaw ? parseInt(daysRaw, 10) : null;
+        if (daysRaw && (isNaN(days) || days < 1 || days > 3650)) {
+          statusEl.textContent = "天数必须是 1 到 3650 之间的整数,或留空表示全部。";
+          statusEl.classList.add("error");
+          return;
+        }
+        const qs = days ? `?days=${days}` : "";
+        const scope = days ? `last-${days}d` : "all";
+        await downloadJsonFromApi(
+          `/api/accounts/${encodeURIComponent(editingId)}/export/email-state${qs}`,
+          `xemail-state-${editingId}-${scope}.json`,
+          btn,
+          statusEl,
+        );
+      }
+
+      // Two-phase import: POST to /preview first (no writes), show the
+      // batched confirmation dialog, then POST to the real endpoint. The
+      // preview returns per-bucket counts so the user sees "N 封将覆盖,
+      // M 封完全一致跳过, K 封找不到" before committing.
+      async function importEmailState() {
+        const input = $("import_email_state_file");
+        const btn = $("btn_import_email_state");
+        const statusEl = $("import_email_state_status");
+        statusEl.classList.remove("error", "success");
+        statusEl.innerHTML = "";
+        if (!editingId) {
+          statusEl.textContent = t("请先保存账号后再导入。");
+          statusEl.classList.add("error");
+          return;
+        }
+        const f = input.files && input.files[0];
+        if (!f) {
+          statusEl.textContent = "请先选择一个 email-state.json 文件。";
+          statusEl.classList.add("error");
+          return;
+        }
+        const oldText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = t("检查中…");
+        try {
+          // Phase 1 — dry-run preview.
+          let fd = new FormData();
+          fd.append("file", f);
+          let res = await fetch(
+            `/api/accounts/${encodeURIComponent(editingId)}/import/email-state/preview`,
+            { method: "POST", credentials: "same-origin", body: fd }
+          );
+          let data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(formatApiError(data) || `HTTP ${res.status}`);
+          const p = data.preview || {};
+          if (p.update_count === 0) {
+            statusEl.textContent =
+              `无需导入:` +
+              ` ${p.identical_count ?? 0} 封状态已一致 · ` +
+              `${p.missing_count ?? 0} 封在本机找不到 · ` +
+              `${p.invalid_count ?? 0} 条格式无效。`;
+            statusEl.classList.add("success");
+            return;
+          }
+          // Phase 2 — batched user confirmation, then real POST.
+          const lines = [
+            `确认把「${f.name}」的邮件状态导入到账号「${currentAccountLabel()}」？`,
+            "",
+            `  · 将覆盖 ${p.update_count} 封邮件的状态(本机状态会被替换)`,
+            `  · 已跳过 ${p.identical_count ?? 0} 封状态完全一致的邮件`,
+            `  · 已跳过 ${p.missing_count ?? 0} 封本机找不到对应邮件的条目`,
+          ];
+          if ((p.invalid_count ?? 0) > 0) {
+            lines.push(`  · 已跳过 ${p.invalid_count} 条格式无效的条目`);
+          }
+          if ((p.skipped_category_fields ?? 0) > 0) {
+            lines.push(
+              `  · ${p.skipped_category_fields} 封邮件的「分类」字段因目标账号不存在该文件夹而被跳过(其它字段照常更新)`
+            );
+          }
+          lines.push("", "此操作会直接写入,不可撤销。继续?");
+          if (!window.confirm(lines.join("\n"))) {
+            statusEl.textContent = "已取消。";
+            return;
+          }
+          btn.textContent = t("导入中…");
+          fd = new FormData();
+          fd.append("file", f);
+          res = await fetch(
+            `/api/accounts/${encodeURIComponent(editingId)}/import/email-state`,
+            { method: "POST", credentials: "same-origin", body: fd }
+          );
+          data = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(formatApiError(data) || `HTTP ${res.status}`);
+          const s = data.summary || {};
+          const parts = [`已覆盖 ${s.updated ?? 0} 封`];
+          if (s.skipped_identical) parts.push(`${s.skipped_identical} 封一致跳过`);
+          if (s.skipped_missing) parts.push(`${s.skipped_missing} 封本机找不到跳过`);
+          const extras = [];
+          if (s.imap_flag_jobs_scheduled) {
+            extras.push(`已安排 ${s.imap_flag_jobs_scheduled} 个 IMAP flag 同步任务`);
+          }
+          if (s.imap_delete_jobs_scheduled) {
+            extras.push(`${s.imap_delete_jobs_scheduled} 个 IMAP 删除同步任务`);
+          }
+          let msg = `导入完成:${parts.join(" · ")}`;
+          if (extras.length) msg += ` · ${extras.join(" · ")}`;
+          statusEl.textContent = msg;
+          statusEl.classList.add("success");
+          input.value = "";
+        } catch (err) {
+          statusEl.textContent = "导入失败:" + (err.message || "未知错误");
+          statusEl.classList.add("error");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = oldText;
+        }
       }
 
     </script>

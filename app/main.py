@@ -209,10 +209,13 @@ from app.storage import (
     read_desktop_settings,
     read_emails,
     ImportConflictError,
+    apply_email_state_import_for_account,
+    export_email_state_for_account,
     export_folders_for_account,
     export_prompts_for_account,
     import_folders_for_account,
     import_prompts_for_account,
+    preview_email_state_import_for_account,
     read_field_config_for_account,
     read_folders,
     read_forward_rules_for_account,
@@ -1135,6 +1138,144 @@ def export_folders_for_account_endpoint(
         media_type="application/json; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
+
+
+# -------- per-account email-state export / import ---------
+#
+# Moves per-email user state (read / replied / important / pinned /
+# handled / category / spam_reason / deleted / auto_forwarded_folders)
+# between two installs of XEmail talking to the same mailbox. Alignment
+# is by RFC 5322 Message-ID so local internal ids don't need to match.
+# See app/storage.py :: EMAIL_STATE_FIELDS for the exact field list.
+
+@app.get("/api/accounts/{account_id}/export/email-state")
+def export_email_state_for_account_endpoint(
+    account_id: str,
+    days: Optional[int] = Query(
+        default=None,
+        ge=1,
+        le=3650,
+        description="只导出最近 N 天内收到的邮件;留空导出全部。",
+    ),
+    user: User = Depends(current_user),
+) -> Response:
+    """Download this account's per-email state as JSON. The output can be
+    imported on another install of XEmail connected to the same mailbox
+    to copy over read/important/category/etc. Email bodies and
+    attachments are intentionally NOT included — those come from the
+    IMAP server directly."""
+    _assert_owner_or_admin(account_id, user)
+    try:
+        payload = export_email_state_for_account(account_id, days=days)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    scope = f"last-{days}d" if days else "all"
+    filename = f"xemail-state-{account_id}-{scope}.json"
+    return Response(
+        content=body,
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/accounts/{account_id}/import/email-state/preview")
+async def preview_email_state_for_account_endpoint(
+    account_id: str,
+    file: UploadFile = File(...),
+    user: User = Depends(current_user),
+) -> Dict[str, Any]:
+    """Dry-run: show how many rows would be updated / skipped if the
+    file were imported. Mutates nothing. The UI calls this first to
+    populate the confirm dialog so the user sees the batch summary
+    instead of having to approve each email one-by-one."""
+    _assert_owner_or_admin(account_id, user)
+    data = await _read_uploaded_json(file, max_bytes=50 * 1024 * 1024)
+    try:
+        plan = preview_email_state_import_for_account(account_id, data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    # Trim the plan down for the response — the UI only needs the
+    # per-bucket counts. Carrying the per-row changes list to the
+    # browser would bloat the payload for no benefit.
+    return {
+        "status": "ok",
+        "preview": {
+            "update_count": plan["update_count"],
+            "identical_count": plan["identical_count"],
+            "missing_count": plan["missing_count"],
+            "invalid_count": plan["invalid_count"],
+            "skipped_category_fields": plan["skipped_category_fields"],
+        },
+    }
+
+
+@app.post("/api/accounts/{account_id}/import/email-state")
+async def import_email_state_for_account_endpoint(
+    account_id: str,
+    background: BackgroundTasks,
+    file: UploadFile = File(...),
+    user: User = Depends(current_user),
+) -> Dict[str, Any]:
+    """Apply the email-state file to this account. Override-wins:
+    incoming values replace local values for each field that differs,
+    including going from True → False. Emails whose message_id can't
+    be matched locally are silently skipped (missing_count in the
+    response) — the user can re-import after fetching more mail.
+
+    For rows where read / replied / deleted change, this schedules a
+    best-effort IMAP flag push so the mailbox server reflects the new
+    state — same code path the single-email update endpoint uses."""
+    _assert_owner_or_admin(account_id, user)
+    data = await _read_uploaded_json(file, max_bytes=50 * 1024 * 1024)
+    try:
+        plan = preview_email_state_import_for_account(account_id, data)
+        imap_jobs = apply_email_state_import_for_account(account_id, plan["plan"])
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    # Only kick off IMAP pushes when the account owner enabled it;
+    # otherwise the user explicitly asked for local-only edits.
+    acc = get_account(account_id)
+    owner_sync = SyncSettings(**((acc or {}).get("sync") or {}))
+    scheduled_flag_jobs = 0
+    scheduled_delete_jobs = 0
+    if imap_jobs and (owner_sync.sync_flags or owner_sync.sync_deletes):
+        for job in imap_jobs:
+            if owner_sync.sync_flags and (
+                job.get("read") is not None or job.get("replied") is not None
+            ):
+                background.add_task(
+                    _bg_sync_flags,
+                    job["account_id"],
+                    job.get("imap_mailbox"),
+                    job.get("imap_uid"),
+                    seen=job.get("read"),
+                    answered=job.get("replied"),
+                )
+                scheduled_flag_jobs += 1
+            if owner_sync.sync_deletes and job.get("deleted") is not None:
+                background.add_task(
+                    _bg_sync_deleted,
+                    job["account_id"],
+                    job.get("imap_mailbox"),
+                    job.get("imap_uid"),
+                    bool(job["deleted"]),
+                )
+                scheduled_delete_jobs += 1
+
+    return {
+        "status": "ok",
+        "summary": {
+            "updated": plan["update_count"],
+            "skipped_identical": plan["identical_count"],
+            "skipped_missing": plan["missing_count"],
+            "skipped_invalid": plan["invalid_count"],
+            "skipped_category_fields": plan["skipped_category_fields"],
+            "imap_flag_jobs_scheduled": scheduled_flag_jobs,
+            "imap_delete_jobs_scheduled": scheduled_delete_jobs,
+        },
+    }
 
 
 @app.get("/api/system/mode", response_model=SystemModeStatus)

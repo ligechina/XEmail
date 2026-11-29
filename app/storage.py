@@ -30,6 +30,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -1720,6 +1721,276 @@ def export_folders_for_account(account_id: str) -> Dict[str, List[str]]:
         )
     ]
     return {account_id: names}
+
+
+# ── per-account email-state export / import ─────────────────────────────
+#
+# One-off migration of user-set state (read, important, pinned, handled,
+# category, spam_reason, auto_forwarded_folders — plus IMAP-equivalent
+# flags read/replied/deleted) between devices sharing the same mailbox.
+# Alignment key is the RFC 5322 Message-ID: the two devices have
+# different local ids but the same message_id, so the join is stable.
+
+# Fields we round-trip. Kept here as one tuple so the export, preview,
+# and apply functions can't drift out of sync.
+EMAIL_STATE_FIELDS = (
+    "read",
+    "replied",
+    "deleted",
+    "important",
+    "pinned",
+    "handled",
+    "category",
+    "spam_reason",
+    "auto_forwarded_folders",
+)
+
+# Fields whose equivalent on the IMAP side we also push, so a device
+# that has sync_flags turned off still ends up consistent with its own
+# mailbox after an import.
+IMAP_SYNCABLE_STATE_FIELDS = ("read", "replied", "deleted")
+
+
+def export_email_state_for_account(
+    account_id: str, days: Optional[int] = None
+) -> Dict[str, Any]:
+    """Build an email-state.json payload for THIS account. Fields exported
+    are the user-visible state (read / replied / important / etc.) keyed
+    by RFC 5322 Message-ID so another install can join it to its own
+    rows for the same mailbox.
+
+    `days` filters to emails received within the last N days — lexical
+    comparison on the ISO received_at string works because the string
+    is always UTC-normalized. None (or ≤0) means export every email in
+    the account."""
+    if not account_id:
+        raise ValueError("account_id 不能为空")
+
+    acc = get_account(account_id)
+    settings = (acc or {}).get("settings") or {}
+    label = (acc or {}).get("label", "")
+    sender_email = settings.get("sender_email", "")
+
+    cutoff: Optional[str] = None
+    if days is not None and days > 0:
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=int(days))).isoformat()
+
+    conn = _get_conn()
+    if cutoff:
+        rows = conn.execute(
+            "SELECT data_json FROM emails WHERE account_id = ? AND received_at >= ? "
+            "ORDER BY received_at",
+            (account_id, cutoff),
+        )
+    else:
+        rows = conn.execute(
+            "SELECT data_json FROM emails WHERE account_id = ? ORDER BY received_at",
+            (account_id,),
+        )
+
+    items: List[Dict[str, Any]] = []
+    for row in rows:
+        e = json.loads(row[0])
+        mid = (e.get("message_id") or "").strip()
+        if not mid:
+            # Message-Id missing means we can't key this row across
+            # devices; silently drop — the alternative is an item no
+            # import could ever match.
+            continue
+        item: Dict[str, Any] = {
+            "message_id": mid,
+            "received_at": e.get("received_at", ""),
+            "subject": e.get("subject", "")[:120],  # for human-readable debugging only
+        }
+        for f in EMAIL_STATE_FIELDS:
+            if f == "auto_forwarded_folders":
+                item[f] = list(e.get(f) or [])
+            else:
+                item[f] = e.get(f)
+        items.append(item)
+
+    return {
+        "schema": "xemail.email-state/1",
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "account_id": account_id,
+        "account_label": label,
+        "sender_email": sender_email,
+        "days_filter": int(days) if (days and days > 0) else None,
+        "item_count": len(items),
+        "items": items,
+    }
+
+
+def _list_local_emails_by_message_id(account_id: str) -> Dict[str, Dict[str, Any]]:
+    """Return {message_id: full email dict} for every email in this
+    account that has a non-empty message_id. One query, caller filters."""
+    out: Dict[str, Dict[str, Any]] = {}
+    rows = _get_conn().execute(
+        "SELECT message_id, data_json FROM emails WHERE account_id = ? "
+        "AND message_id IS NOT NULL AND message_id != ''",
+        (account_id,),
+    )
+    for mid, data_json in rows:
+        if mid and mid not in out:  # first row wins on duplicates
+            out[mid] = json.loads(data_json)
+    return out
+
+
+def _state_field_differs(field: str, new_val: Any, old_val: Any) -> bool:
+    """Field-aware equality: strings compare as empty-equivalent, lists
+    compare as sorted sets, bools get coerced. Keeps noisy diffs from
+    counting as real changes — e.g. None vs "" for spam_reason."""
+    if field == "auto_forwarded_folders":
+        return sorted(list(new_val or [])) != sorted(list(old_val or []))
+    if field in ("category", "spam_reason"):
+        return (new_val or "") != (old_val or "")
+    # read/replied/deleted/important/pinned/handled — booleans
+    return bool(new_val) != bool(old_val)
+
+
+def preview_email_state_import_for_account(
+    account_id: str, data: Any
+) -> Dict[str, Any]:
+    """Classify each incoming item against what's stored locally. Mutates
+    nothing. Returns per-bucket counts plus the resolved update plan the
+    apply step will execute — so the UI can show a preview with the same
+    numbers the write path will produce.
+
+    Buckets:
+      - updates:  incoming email exists locally, and at least one tracked
+                  field differs. The resolved `changes` dict already
+                  honours the folder-exists check (unknown `category`
+                  values are dropped from the plan for that row).
+      - identical: exists locally but every tracked field matches.
+      - missing:  message_id not found in this account's emails table;
+                  nothing we can attach the state to. Caller may re-run
+                  after fetching more mail.
+      - invalid:  item in the file was shaped wrong (no message_id,
+                  not a dict, etc.).
+      - skipped_category_fields: count of individual `category` field
+                  drops due to unknown folder name — reported so the
+                  user knows some fields were quietly skipped.
+    """
+    if not account_id:
+        raise ValueError("account_id 不能为空")
+    if not isinstance(data, dict):
+        raise ValueError("email-state.json 顶层必须是对象 / dict")
+    items = data.get("items")
+    if not isinstance(items, list):
+        raise ValueError("email-state.json 需要包含一个 items 数组")
+
+    local_by_mid = _list_local_emails_by_message_id(account_id)
+    valid_folders = set(read_folders(account_id))
+
+    updates: List[Dict[str, Any]] = []
+    identical_count = 0
+    missing_count = 0
+    invalid_count = 0
+    skipped_category_fields = 0
+
+    for raw in items:
+        if not isinstance(raw, dict):
+            invalid_count += 1
+            continue
+        mid = (raw.get("message_id") or "").strip()
+        if not mid:
+            invalid_count += 1
+            continue
+        local = local_by_mid.get(mid)
+        if local is None:
+            missing_count += 1
+            continue
+        changes: Dict[str, Any] = {}
+        for field in EMAIL_STATE_FIELDS:
+            if field not in raw:
+                continue
+            new_val = raw.get(field)
+            # Pre-check: unknown category → silently drop this field
+            # (other fields still apply). Keeps the import useful even
+            # when folder lists aren't aligned.
+            if field == "category":
+                target = (new_val or "").strip()
+                if target and target not in valid_folders:
+                    skipped_category_fields += 1
+                    continue
+            if _state_field_differs(field, new_val, local.get(field)):
+                changes[field] = new_val
+        if not changes:
+            identical_count += 1
+            continue
+        updates.append({
+            "local_id": local["id"],
+            "message_id": mid,
+            "changes": changes,
+            "imap_mailbox": local.get("imap_mailbox"),
+            "imap_uid": local.get("imap_uid"),
+        })
+
+    return {
+        "update_count": len(updates),
+        "identical_count": identical_count,
+        "missing_count": missing_count,
+        "invalid_count": invalid_count,
+        "skipped_category_fields": skipped_category_fields,
+        "plan": updates,
+    }
+
+
+def apply_email_state_import_for_account(
+    account_id: str, plan: List[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Apply the update plan returned by preview_email_state_import_*.
+    Writes each row in its own transaction (safer than one giant batch:
+    a mid-import crash leaves a consistent partial state and you can
+    re-import without replaying already-applied rows).
+
+    Returns a list of 'imap_sync_jobs' — one per row where read /
+    replied / deleted changed — so the caller can schedule IMAP flag
+    pushes in background tasks. Storage layer doesn't own backgrounds."""
+    if not account_id:
+        raise ValueError("account_id 不能为空")
+
+    imap_jobs: List[Dict[str, Any]] = []
+
+    for entry in plan:
+        local_id = entry.get("local_id")
+        changes = entry.get("changes") or {}
+        if not local_id or not changes:
+            continue
+        with _write_txn() as conn:
+            row = conn.execute(
+                "SELECT data_json FROM emails WHERE id = ?", (local_id,)
+            ).fetchone()
+            if row is None:
+                continue  # was deleted between preview and apply — safe to skip
+            e = json.loads(row[0])
+            for k, v in changes.items():
+                e[k] = v
+            # Mirror the deleted_at bookkeeping the single-email update
+            # endpoint maintains, so soft-deletes carry a timestamp.
+            if "deleted" in changes:
+                if bool(changes["deleted"]):
+                    if not e.get("deleted_at"):
+                        e["deleted_at"] = datetime.now(timezone.utc).isoformat()
+                else:
+                    e["deleted_at"] = None
+            _insert_email_row(conn, e)
+
+        # Collect IMAP push jobs — route schedules them as background tasks.
+        imap_fields = {
+            k: v for k, v in changes.items() if k in IMAP_SYNCABLE_STATE_FIELDS
+        }
+        if imap_fields:
+            imap_jobs.append({
+                "account_id": account_id,
+                "imap_mailbox": entry.get("imap_mailbox"),
+                "imap_uid": entry.get("imap_uid"),
+                "read": imap_fields.get("read"),
+                "replied": imap_fields.get("replied"),
+                "deleted": imap_fields.get("deleted"),
+            })
+
+    return imap_jobs
 
 
 def replace_prompts_file(data: Dict[str, Any]) -> Dict[str, int]:
