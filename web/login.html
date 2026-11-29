@@ -442,6 +442,14 @@
               );
               if (regTab) regTab.style.display = "none";
             }
+            // Hide the "忘记密码" link in public mode (XEMAIL_PUBLIC_MODE=1).
+            // The filesystem-challenge recovery is disabled server-side there
+            // and the endpoint returns 403 — the admin resets passwords via
+            // the /admin panel instead.
+            if (s.allow_password_reset === false) {
+              const forgotLink = document.getElementById("link_forgot");
+              if (forgotLink) forgotLink.style.display = "none";
+            }
             recoverInputFocus();
           }
         } catch (err) {

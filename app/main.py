@@ -124,6 +124,19 @@ from app.services.auth import (
     require_admin,
     verify_password,
 )
+from app.services.security import (
+    LOGIN_LIMITER,
+    PASSWORD_RESET_LIMITER,
+    PUBLIC_MODE,
+    REGISTER_LIMITER,
+    apply_security_headers,
+    audit,
+    clear_failures_fields,
+    failure_fields_after_bad_login,
+    rate_limit,
+    seconds_locked_out,
+    session_cookie_kwargs,
+)
 
 from app.services.email_client import (
     UNCLASSIFIED,
@@ -299,13 +312,46 @@ app.add_middleware(
     ),
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# CORS: local/desktop mode is permissive (pywebview may navigate the
+# webview to arbitrary file:// or null origins and still needs to hit
+# /api/*). Public mode locks everything down to same-origin only — the
+# public UI and API live on the same hostname, so no cross-origin
+# requests should ever happen; anything that tries to is an attacker.
+if PUBLIC_MODE:
+    # allow_origins=[] with allow_credentials=False means the middleware
+    # emits no ACAO header at all, which is the correct answer for a
+    # same-origin-only deployment. The browser's own same-origin policy
+    # still allows the UI to call the API as before, because a page
+    # served from https://mail.pkuseke.com talking to that same origin
+    # doesn't trigger CORS at all.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[],
+        allow_credentials=False,
+        allow_methods=[],
+        allow_headers=[],
+    )
+else:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+
+@app.middleware("http")
+async def attach_security_headers(request: Request, call_next):
+    """HSTS, X-Frame-Options, nosniff, Referrer-Policy, and a loose CSP
+    on every response. See app/services/security.py for the exact header
+    values and the rationale behind the CSP being loose for now."""
+    response = await call_next(request)
+    try:
+        apply_security_headers(response, request)
+    except Exception:
+        pass
+    return response
 
 # Endpoints that own the session cookie themselves — login/setup/register
 # set a fresh cookie, logout deletes it. The sliding-TTL middleware skips
@@ -344,9 +390,7 @@ async def slide_session_cookie_expiry(request: Request, call_next):
         key=SESSION_COOKIE_NAME,
         value=make_session_token(uid),
         max_age=SESSION_TTL_SECONDS,
-        httponly=True,
-        samesite="lax",
-        path="/",
+        **session_cookie_kwargs(),
     )
     return response
 
@@ -512,9 +556,7 @@ def _set_session_cookie(resp: Response, user_id: str) -> None:
         key=SESSION_COOKIE_NAME,
         value=make_session_token(user_id),
         max_age=SESSION_TTL_SECONDS,
-        httponly=True,
-        samesite="lax",
-        path="/",
+        **session_cookie_kwargs(),
     )
 
 
@@ -532,6 +574,12 @@ def auth_status(user: Optional[User] = Depends(optional_user)) -> AuthStatus:
         initialized=has_any_user(),
         current_user=user,
         allow_public_register=_XEMAIL_ALLOW_PUBLIC_REGISTER,
+        # Password reset uses an on-disk challenge file that assumes the
+        # user is the same person who owns the data directory — true for
+        # a desktop install, dangerous for a public server. Disable it
+        # in public mode; the login page will hide "忘记密码" and point
+        # the user at the admin instead.
+        allow_password_reset=not PUBLIC_MODE,
     )
 
 
@@ -541,7 +589,9 @@ def auth_me(user: User = Depends(current_user)) -> User:
 
 
 @app.post("/api/auth/setup", response_model=User)
-def auth_setup(payload: UserRegister, response: Response) -> User:
+def auth_setup(
+    payload: UserRegister, request: Request, response: Response
+) -> User:
     """First-run wizard: create the bootstrap admin. Only allowed when the
     users table is empty, so it cannot be re-triggered after the fact."""
     if has_any_user():
@@ -559,22 +609,42 @@ def auth_setup(payload: UserRegister, response: Response) -> User:
     # Stamp ownership on any legacy accounts so the bootstrap admin owns them.
     assign_orphan_accounts_to(uid)
     _set_session_cookie(response, uid)
+    audit(
+        "auth.setup",
+        request=request,
+        username=user_dict["username"],
+        user_id=uid,
+        ok=True,
+    )
     return User(**{**user_dict, "id": uid})
 
 
 @app.post("/api/auth/register", response_model=User)
-def auth_register(payload: UserRegister, response: Response) -> User:
+def auth_register(
+    payload: UserRegister, request: Request, response: Response
+) -> User:
     """Self-service registration for a normal user. Disallowed before setup so
     the system always has an admin first; also gated by the
     XEMAIL_ALLOW_PUBLIC_REGISTER env var so public deployments can close the
     door (admins can still create users via the admin panel)."""
+    rate_limit(request, REGISTER_LIMITER)
     if not _XEMAIL_ALLOW_PUBLIC_REGISTER:
+        audit(
+            "auth.register", request=request,
+            username=(payload.username or "").strip(),
+            ok=False, reason="disabled",
+        )
         raise HTTPException(
             status_code=403, detail="公开注册已关闭，请联系管理员开通账号。"
         )
     if not has_any_user():
         raise HTTPException(status_code=409, detail="系统尚未初始化，请先设置管理员。")
     if get_user_by_username(payload.username):
+        audit(
+            "auth.register", request=request,
+            username=(payload.username or "").strip(),
+            ok=False, reason="username_taken",
+        )
         raise HTTPException(status_code=409, detail="用户名已存在。")
     user_dict = {
         "username": payload.username.strip(),
@@ -585,15 +655,70 @@ def auth_register(payload: UserRegister, response: Response) -> User:
     }
     uid = add_user(user_dict)
     _set_session_cookie(response, uid)
+    audit(
+        "auth.register", request=request,
+        username=user_dict["username"], user_id=uid, ok=True,
+    )
     return User(**{**user_dict, "id": uid})
 
 
 @app.post("/api/auth/login", response_model=User)
-def auth_login(payload: UserLogin, response: Response) -> User:
-    record = get_user_by_username(payload.username)
-    if not record or not verify_password(payload.password, record.get("password_hash", "")):
+def auth_login(
+    payload: UserLogin, request: Request, response: Response
+) -> User:
+    rate_limit(request, LOGIN_LIMITER)
+    uname = (payload.username or "").strip()
+    record = get_user_by_username(uname)
+    # Lockout: short-circuit before the hash comparison so a locked
+    # attacker can't learn anything from timing. We only apply lockout
+    # when the user actually exists — enumerating lockouts against
+    # non-existent usernames doesn't buy an attacker anything.
+    if record is not None:
+        remaining = seconds_locked_out(record)
+        if remaining is not None:
+            audit(
+                "auth.login", request=request, username=uname,
+                user_id=record.get("id"), ok=False, reason="locked_out",
+                locked_seconds_remaining=remaining,
+            )
+            minutes = max(1, (remaining + 59) // 60)
+            raise HTTPException(
+                status_code=423,
+                detail=f"账号已临时锁定，请 {minutes} 分钟后再试。",
+                headers={"Retry-After": str(remaining)},
+            )
+    bad = record is None or not verify_password(
+        payload.password, record.get("password_hash", "")
+    )
+    if bad:
+        if record is not None:
+            fields = failure_fields_after_bad_login(record)
+            try:
+                update_user(record["id"], fields)
+            except Exception:
+                pass
+            audit(
+                "auth.login", request=request, username=uname,
+                user_id=record.get("id"), ok=False, reason="bad_password",
+                failures=fields.get("failed_login_count"),
+                locked_until=fields.get("locked_until"),
+            )
+        else:
+            audit(
+                "auth.login", request=request, username=uname,
+                ok=False, reason="unknown_user",
+            )
         raise HTTPException(status_code=401, detail="用户名或密码错误。")
+    # Success — clear any prior failure state and issue the session cookie.
+    try:
+        update_user(record["id"], clear_failures_fields())
+    except Exception:
+        pass
     _set_session_cookie(response, record["id"])
+    audit(
+        "auth.login", request=request, username=record.get("username", uname),
+        user_id=record["id"], ok=True,
+    )
     return User(
         id=record["id"],
         username=record["username"],
@@ -604,8 +729,18 @@ def auth_login(payload: UserLogin, response: Response) -> User:
 
 
 @app.post("/api/auth/logout")
-def auth_logout(response: Response) -> Dict[str, str]:
+def auth_logout(
+    request: Request,
+    response: Response,
+    user: Optional[User] = Depends(optional_user),
+) -> Dict[str, str]:
     _clear_session_cookie(response)
+    audit(
+        "auth.logout", request=request,
+        username=(user.username if user else None),
+        user_id=(user.id if user else None),
+        ok=True,
+    )
     return {"status": "ok"}
 
 
@@ -715,12 +850,29 @@ class PasswordResetComplete(BaseModel):
 
 
 @app.post("/api/auth/password-reset/request")
-def auth_password_reset_request(payload: PasswordResetRequest) -> Dict[str, Any]:
+def auth_password_reset_request(
+    payload: PasswordResetRequest, request: Request
+) -> Dict[str, Any]:
     """Create a fresh challenge code for the given username and drop it
     into `<data_dir>/.password_reset_challenge`. Returns the path the
     user must open — NEVER the code itself. Always returns success even
     when the username doesn't exist, so a remote probe can't enumerate
     valid usernames."""
+    if PUBLIC_MODE:
+        # On a public server the filesystem-challenge assumption breaks:
+        # an attacker who finds any read primitive on the data dir would
+        # defeat the whole flow. Admin-only reset via /api/users/{id}/password
+        # is the public-mode recovery path.
+        audit(
+            "auth.pwreset.request", request=request,
+            username=(payload.username or "").strip(),
+            ok=False, reason="disabled_public_mode",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="此服务器已禁用自助密码重置，请联系管理员重置密码。",
+        )
+    rate_limit(request, PASSWORD_RESET_LIMITER)
     uname = (payload.username or "").strip()
     if not uname:
         raise HTTPException(status_code=400, detail="用户名不能为空。")
@@ -729,6 +881,9 @@ def auth_password_reset_request(payload: PasswordResetRequest) -> Dict[str, Any]
     # actually looks up the user do we branch — but by then the code
     # verification already gates the sensitive path.
     path, ttl = _write_pw_reset_challenge(uname)
+    audit(
+        "auth.pwreset.request", request=request, username=uname, ok=True,
+    )
     return {
         "status": "ok",
         "challenge_path": str(path),
@@ -740,11 +895,23 @@ def auth_password_reset_request(payload: PasswordResetRequest) -> Dict[str, Any]
 @app.post("/api/auth/password-reset/complete", response_model=User)
 def auth_password_reset_complete(
     payload: PasswordResetComplete,
+    request: Request,
     response: Response,
 ) -> User:
     """Verify the code from the on-disk challenge and set the user's
     new password hash. On success also drops a fresh session cookie so
     the user is logged in immediately."""
+    if PUBLIC_MODE:
+        audit(
+            "auth.pwreset.complete", request=request,
+            username=(payload.username or "").strip(),
+            ok=False, reason="disabled_public_mode",
+        )
+        raise HTTPException(
+            status_code=403,
+            detail="此服务器已禁用自助密码重置，请联系管理员重置密码。",
+        )
+    rate_limit(request, PASSWORD_RESET_LIMITER)
     uname = (payload.username or "").strip()
     code = (payload.code or "").strip()
     new_pw = (payload.new_password or "")
@@ -756,9 +923,20 @@ def auth_password_reset_complete(
 
     record = get_user_by_username(uname)
     if not record:
+        audit(
+            "auth.pwreset.complete", request=request, username=uname,
+            ok=False, reason="unknown_user",
+        )
         raise HTTPException(status_code=404, detail="用户不存在。")
-    update_user(record["id"], {"password_hash": hash_password(new_pw)})
+    # Also clear any login-failure lockout so the user can sign straight in.
+    fields = {"password_hash": hash_password(new_pw)}
+    fields.update(clear_failures_fields())
+    update_user(record["id"], fields)
     _set_session_cookie(response, record["id"])
+    audit(
+        "auth.pwreset.complete", request=request, username=uname,
+        user_id=record["id"], ok=True,
+    )
     fresh = get_user(record["id"]) or record
     return User(
         id=fresh["id"],
@@ -816,11 +994,24 @@ def admin_delete_user(
 
 @app.post("/api/users/{user_id}/password")
 def admin_reset_password(
-    user_id: str, payload: PasswordReset, _: User = Depends(require_admin)
+    user_id: str,
+    payload: PasswordReset,
+    request: Request,
+    admin: User = Depends(require_admin),
 ) -> Dict[str, str]:
-    if not get_user(user_id):
+    target = get_user(user_id)
+    if not target:
         raise HTTPException(status_code=404, detail="用户不存在。")
-    update_user(user_id, {"password_hash": hash_password(payload.new_password)})
+    # Admin reset also unlocks the account and resets the failure counter —
+    # otherwise the user they're trying to help would still be locked out.
+    fields = {"password_hash": hash_password(payload.new_password)}
+    fields.update(clear_failures_fields())
+    update_user(user_id, fields)
+    audit(
+        "auth.admin_reset_password", request=request,
+        username=target.get("username"), user_id=user_id, ok=True,
+        actor_username=admin.username, actor_user_id=admin.id,
+    )
     return {"status": "ok"}
 
 

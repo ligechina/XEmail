@@ -283,6 +283,12 @@ class AuthStatus(BaseModel):
     # XEMAIL_ALLOW_PUBLIC_REGISTER env var on the server; the login page
     # hides its "register" tab when this is False.
     allow_public_register: bool = True
+    # Whether /api/auth/password-reset/* is enabled. Mirrors the inverse
+    # of XEMAIL_PUBLIC_MODE: in public mode the filesystem-challenge
+    # recovery is disabled (an attacker who can read the data dir could
+    # otherwise walk in), so the login page hides the "forgot password"
+    # link and tells the user to contact the admin instead.
+    allow_password_reset: bool = True
 
 
 # -------- spam classification prompts --------
