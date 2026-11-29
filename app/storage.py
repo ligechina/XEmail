@@ -1803,10 +1803,18 @@ def export_email_state_for_account(
             "subject": e.get("subject", "")[:120],  # for human-readable debugging only
         }
         for f in EMAIL_STATE_FIELDS:
+            val = e.get(f)
+            # Coerce / omit None so downstream import never writes null
+            # into a Pydantic-non-null field. Booleans get real bools,
+            # strings get "", lists get []. Legacy rows that were saved
+            # before a given field existed round-trip through this as
+            # the field's documented default.
             if f == "auto_forwarded_folders":
-                item[f] = list(e.get(f) or [])
-            else:
-                item[f] = e.get(f)
+                item[f] = list(val) if isinstance(val, list) else []
+            elif f in ("category", "spam_reason"):
+                item[f] = val if isinstance(val, str) else ""
+            else:  # read / replied / deleted / important / pinned / handled
+                item[f] = bool(val) if val is not None else False
         items.append(item)
 
     return {
@@ -1905,6 +1913,13 @@ def preview_email_state_import_for_account(
             if field not in raw:
                 continue
             new_val = raw.get(field)
+            # Explicit null in the file → treat as "not specified", never
+            # write it into the DB. A boolean field with value None would
+            # fail Pydantic validation on the next read of EmailRecord
+            # and take the whole /api/emails list offline until a manual
+            # SQL cleanup. Learned from the first-import bug Nov 30 2026.
+            if new_val is None:
+                continue
             # Pre-check: unknown category → silently drop this field
             # (other fields still apply). Keeps the import useful even
             # when folder lists aren't aligned.
