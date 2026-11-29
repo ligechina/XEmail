@@ -3079,12 +3079,167 @@
         background: var(--surface-muted);
         color: var(--text);
       }
+
+      /* ========== Mobile / narrow-viewport adaptation ==========
+         Desktop keeps the 3-pane grid (folders | list | reading | prompts).
+         Under 820px we collapse to one visible pane at a time:
+          - Sidebar becomes an off-canvas drawer, opened by the ☰ in topbar.
+          - Topbar wraps: brand on row 1, toolbar on row 2; low-value
+            buttons are hidden (they stay on desktop and in /settings).
+          - Mail list and detail pane stack in the same grid cell; the
+            `.detail-open` class on `.app` swaps which one is visible.
+          - A floating "← 返回列表" chip (bottom-right) takes the user back.
+          - Prompts panel is hidden; use the desktop to tune classifier. */
+      .mobile-only { display: none; }
+      #mobile_hamburger_btn { display: none; }
+      #mobile_back_btn { display: none; }
+      #mobile_sidebar_backdrop { display: none; }
+
+      @media (max-width: 820px) {
+        header.topbar {
+          flex-wrap: wrap;
+          height: auto;
+          min-height: 48px;
+          padding: 8px 10px;
+          gap: 6px;
+          align-items: center;
+          justify-content: flex-start;
+        }
+        .brand { gap: 6px; font-size: 15px; flex: 1 1 auto; min-width: 0; }
+        .brand .build-version { display: none; }
+        #mobile_hamburger_btn {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 18px;
+          padding: 6px 12px;
+          line-height: 1;
+          flex-shrink: 0;
+        }
+        .toolbar {
+          flex-wrap: wrap;
+          width: 100%;
+          row-gap: 6px;
+          order: 2;
+        }
+        .toolbar .btn {
+          padding: 6px 10px;
+          font-size: 13px;
+        }
+        .account-switcher {
+          max-width: 100%;
+          flex: 1 1 60%;
+          min-width: 140px;
+        }
+        /* Hide secondary actions on mobile; keep 撰写 / 收取 / 刷新 /
+           设置 / 退出. The rest remain accessible on desktop. */
+        #btn_classify,
+        #btn_reclassify,
+        #btn_fix_times,
+        #btn_reset,
+        #btn_toggle_prompts,
+        #btn_admin,
+        #auto_receive_toggle_label,
+        a.btn-ghost[href="/contacts"],
+        #current_user {
+          display: none !important;
+        }
+
+        .status-bar { padding: 6px 12px; font-size: 12px; }
+
+        /* Single-column layout: maillist and detail share one grid cell. */
+        .layout,
+        .layout.prompts-hidden {
+          grid-template-columns: 1fr !important;
+          grid-template-rows: 1fr !important;
+        }
+        .layout > .splitter { display: none !important; }
+        .layout > .prompts { display: none !important; }
+        .layout > .maillist,
+        .layout > .detail {
+          grid-column: 1;
+          grid-row: 1;
+          min-width: 0;
+          border-right: 0;
+        }
+        /* Sidebar → off-canvas drawer, slides in from the left. */
+        .layout > .sidebar {
+          position: fixed;
+          top: 0; left: 0; bottom: 0;
+          width: 78vw;
+          max-width: 320px;
+          z-index: 60;
+          transform: translateX(-100%);
+          transition: transform 0.22s ease;
+          box-shadow: 2px 0 14px rgba(0, 0, 0, 0.22);
+          padding-top: 16px;
+          overflow-y: auto;
+        }
+        .app.sidebar-open .layout > .sidebar {
+          transform: translateX(0);
+        }
+        #mobile_sidebar_backdrop {
+          position: fixed;
+          inset: 0;
+          background: rgba(0, 0, 0, 0.4);
+          z-index: 55;
+          display: none;
+        }
+        .app.sidebar-open #mobile_sidebar_backdrop {
+          display: block;
+        }
+        /* Detail hidden until a mail is picked; then overlays the list. */
+        .layout > .detail { display: none; }
+        .app.detail-open .layout > .maillist { display: none; }
+        .app.detail-open .layout > .detail { display: flex; }
+
+        /* Floating "back" chip (bottom-right FAB) when viewing a mail. */
+        .app.detail-open #mobile_back_btn {
+          display: inline-flex;
+          position: fixed;
+          bottom: 20px;
+          right: 16px;
+          z-index: 70;
+          padding: 10px 16px;
+          border-radius: 999px;
+          background: var(--primary, #2563eb);
+          color: #fff;
+          border: 0;
+          box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+          font-size: 14px;
+          font-weight: 500;
+          align-items: center;
+          gap: 4px;
+          cursor: pointer;
+        }
+
+        /* Compact detail and list headers on mobile. */
+        .detail-header { padding: 14px 16px; }
+        .detail-header .subject { font-size: 16px; }
+        .detail-body { padding: 10px 14px 80px !important; }
+        .detail-meta { font-size: 12px; }
+        .maillist .list-header { padding: 8px 12px; }
+      }
+
+      /* Extra squeeze for small phones (iPhone SE and narrower). */
+      @media (max-width: 400px) {
+        .brand span:not(.logo):not(.build-version) { display: none; }
+        .toolbar .btn { padding: 5px 8px; font-size: 12px; }
+      }
     </style>
     <script src="/i18n.js"></script>
   </head>
   <body>
     <div class="app">
       <header class="topbar">
+        <button
+          type="button"
+          class="btn btn-ghost"
+          id="mobile_hamburger_btn"
+          onclick="toggleMobileSidebar()"
+          title="文件夹"
+          aria-label="文件夹"
+        >☰</button>
         <div class="brand">
           <img class="logo" src="/logo.svg" alt="XEmail" />
           <span>XEmail</span>
@@ -3213,6 +3368,20 @@
       </header>
 
       <div class="status-bar" id="status">就绪</div>
+
+      <!-- Mobile-only overlay + FAB. CSS keeps them hidden on desktop and
+           shown only when .app has `sidebar-open` / `detail-open`. -->
+      <div
+        id="mobile_sidebar_backdrop"
+        onclick="toggleMobileSidebar()"
+        aria-hidden="true"
+      ></div>
+      <button
+        type="button"
+        id="mobile_back_btn"
+        onclick="closeMobileDetail()"
+        title="返回邮件列表"
+      >← 返回列表</button>
 
       <div class="layout" id="layout">
         <aside class="sidebar" id="folder_list"></aside>
@@ -8786,6 +8955,7 @@
         renderFolders();
         renderList();
         renderDetail(null);
+        try { document.querySelector(".app").classList.remove("sidebar-open"); } catch (_) {}
       }
 
       function updateMergeToggleButton() {
@@ -10306,6 +10476,12 @@
         // Keep the AI pane in sync with whatever email is on screen.
         // A null `item` clears the detail, so the pane closes too.
         try { syncAiPaneForItem(item); } catch (_) {}
+        // Mobile: switch which pane the single-column grid shows. On
+        // desktop the class is set too but has no visual effect — the
+        // @media rule that acts on it only fires under 820px.
+        try {
+          document.querySelector(".app").classList.toggle("detail-open", !!item);
+        } catch (_) {}
         const root = $("detail");
         if (!item) {
           root.innerHTML = `
@@ -14714,6 +14890,19 @@
           } catch (_) {}
         });
       })();
+
+      // Mobile UX helpers. Wired from the ☰ topbar button, the backdrop,
+      // and the floating "← 返回列表" chip. All no-ops on desktop because
+      // the toggled classes have no visual effect above 820px.
+      function toggleMobileSidebar() {
+        try { document.querySelector(".app").classList.toggle("sidebar-open"); } catch (_) {}
+      }
+      function closeMobileDetail() {
+        try { currentEmailId = null; } catch (_) {}
+        try { currentThreadKey = null; } catch (_) {}
+        try { renderDetail(null); } catch (_) {}
+        try { document.querySelector(".app").classList.remove("detail-open"); } catch (_) {}
+      }
     </script>
   </body>
 </html>
