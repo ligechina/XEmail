@@ -210,8 +210,7 @@
       #btn_receive,
       #btn_refresh,
       #btn_toggle_prompts,
-      #btn_logout,
-      #btn_admin {
+      #btn_logout {
         min-width: 88px;
         justify-content: center;
       }
@@ -497,6 +496,21 @@
         padding: 12px 14px 6px;
         font-size: 13px;
         font-weight: 600;
+      }
+      /* Classification action row at the top of the prompts panel. Both
+         buttons stretch to fill the row so they read as a pair, and a
+         bottom border separates them from the help/rules sections. */
+      .prompts-actions {
+        display: flex;
+        gap: 8px;
+        padding: 10px 14px;
+        border-bottom: 1px solid var(--border);
+        background: var(--surface-muted);
+      }
+      .prompts-actions .btn {
+        flex: 1;
+        justify-content: center;
+        white-space: nowrap;
       }
       .prompts-head {
         display: flex;
@@ -3131,16 +3145,13 @@
           flex: 1 1 60%;
           min-width: 140px;
         }
-        /* Hide secondary actions on mobile; keep 撰写 / 收取 / 刷新 /
-           设置 / 退出. The rest remain accessible on desktop. */
-        #btn_classify,
-        #btn_reclassify,
-        #btn_fix_times,
-        #btn_reset,
+        /* Hide secondary actions on mobile; keep 撰写 / 收取 / 设置 / 退出.
+           The classification controls live inside the prompts panel (hidden
+           on mobile too), so they're unreachable here — intentional, mobile
+           is for reading not tuning. 智能分类设置 toggle makes no sense when
+           the panel itself is hidden. */
         #btn_toggle_prompts,
-        #btn_admin,
         #auto_receive_toggle_label,
-        a.btn-ghost[href="/contacts"],
         #current_user {
           display: none !important;
         }
@@ -3277,7 +3288,7 @@
           <label
             id="auto_receive_toggle_label"
             title="开启后每隔 N 分钟自动收信一次；N 在「⚙ 设置 → 服务器同步 → 自动收信间隔」中配置。开关状态记录在本机浏览器,切账号或清缓存会重置。"
-            style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;user-select:none;margin-left:2px;font-size:12px"
+            style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;user-select:none;margin-left:2px;font-size:12px;white-space:nowrap"
           >
             <input
               type="checkbox"
@@ -3287,45 +3298,7 @@
             />
             <span id="auto_receive_toggle_text">⏱ 自动收信</span>
           </label>
-          <button
-            class="btn"
-            onclick="classifyUnsorted()"
-            id="btn_classify"
-            title="对「未分类」文件夹中的邮件重新跑一遍分类（固定规则 + LLM）"
-          >
-            🧠 执行分类
-          </button>
-          <button
-            class="btn"
-            onclick="reclassifyAll()"
-            id="btn_reclassify"
-            title="对当前账号下所有邮件（含已分类）重新跑一遍分类，不重新从服务器收取"
-          >
-            🔄 重新分类
-          </button>
           <button class="btn" onclick="refreshAll()" id="btn_refresh">刷新</button>
-          <button
-            class="btn"
-            onclick="repairHistoricalTimes()"
-            id="btn_fix_times"
-            title="调试用：按服务器时间修正历史邮件时间（优先 INTERNALDATE）"
-            style="display: none"
-          >
-            🕒 修正时间
-          </button>
-          <button
-            class="btn"
-            onclick="resetReceived()"
-            id="btn_reset"
-            title="调试用：清空当前账号已收到的邮件，方便重新收取测试"
-            style="
-              color: var(--danger, #c33);
-              border-color: var(--danger, #c33);
-              display: none;
-            "
-          >
-            复位
-          </button>
           <button
             class="btn btn-ghost"
             id="btn_toggle_prompts"
@@ -3337,23 +3310,9 @@
           </button>
           <a
             class="btn btn-ghost"
-            href="/contacts"
-            title="通讯录"
-            >📇 通讯录</a
-          >
-          <a
-            class="btn btn-ghost"
             href="/settings"
-            title="设置"
+            title="设置（含通讯录、用户管理等入口）"
             >⚙ 设置</a
-          >
-          <a
-            class="btn btn-ghost"
-            href="/admin"
-            id="btn_admin"
-            title="用户管理"
-            style="display: none"
-            >👥 用户</a
           >
           <span
             id="current_user"
@@ -3361,6 +3320,7 @@
               margin-left: 6px;
               color: var(--text-muted, #6b7280);
               font-size: 13px;
+              white-space: nowrap;
             "
           ></span>
           <button class="btn" onclick="logout()" id="btn_logout">退出</button>
@@ -3546,6 +3506,25 @@
                 ✕
               </button>
             </div>
+          </div>
+          <!-- Classification actions. Moved here from the topbar so the
+               "run the classifier" controls live next to the "tune the
+               classifier" rules/prompts — same mental model, one panel. -->
+          <div class="prompts-actions">
+            <button
+              class="btn btn-primary"
+              type="button"
+              id="btn_classify"
+              onclick="classifyUnsorted()"
+              title="对「未分类」文件夹中的邮件重新跑一遍分类（固定规则 + LLM）"
+            >🧠 执行分类</button>
+            <button
+              class="btn"
+              type="button"
+              id="btn_reclassify"
+              onclick="reclassifyAll()"
+              title="对当前账号下所有邮件（含已分类）重新跑一遍分类，不重新从服务器收取"
+            >🔄 重新分类</button>
           </div>
           <details class="help">
             <summary>使用说明</summary>
@@ -5104,12 +5083,13 @@
       }
 
       function applyDebugVisibility() {
-        // Debug-only toolbar buttons. Hidden in 使用态 (prod) so the main page
-        // looks like a finished product; visible in 开发态 (dev) regardless of
-        // role. 复位 additionally requires admin since the endpoint enforces it.
+        // Dev-only toolbar controls. 刷新 is the only debug button that
+        // still lives in the topbar — 修正时间 / 复位 were removed in the
+        // Nov 2026 cleanup; 执行分类 / 重新分类 moved to the right-side
+        // "智能分类设置" panel, where they're always available regardless
+        // of mode. The ids below are kept defensive in case an older
+        // packaged HTML shim still carries one of the removed buttons.
         const dev = isDevMode();
-        const reclassifyBtn = document.getElementById("btn_reclassify");
-        if (reclassifyBtn) reclassifyBtn.style.display = dev ? "" : "none";
         const refreshBtn = document.getElementById("btn_refresh");
         if (refreshBtn) refreshBtn.style.display = dev ? "" : "none";
         const fixTimesBtn = document.getElementById("btn_fix_times");
@@ -5140,8 +5120,8 @@
         } catch (_) {
           SYSTEM_MODE = "dev";
         }
-        const adminBtn = document.getElementById("btn_admin");
-        if (adminBtn) adminBtn.style.display = isAdmin() ? "" : "none";
+        // Admin-only entry points live on the Settings page now
+        // (see web/settings.html), not in the topbar.
         applyDebugVisibility();
         return true;
       }

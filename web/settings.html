@@ -135,6 +135,34 @@
         color: var(--text-muted);
         font-size: 13px;
       }
+      /* Quick-nav chip strip under the page head. Houses entry points
+         that used to clutter the main-page topbar (通讯录, 用户管理).
+         Each chip is a plain anchor styled as a pill so the row reads
+         as navigation, not primary actions. */
+      .settings-nav {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        margin: 12px 0 0;
+      }
+      .settings-nav .nav-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 12px;
+        border-radius: 999px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        text-decoration: none;
+        font-size: 13px;
+        white-space: nowrap;
+        transition: background 0.12s, border-color 0.12s;
+      }
+      .settings-nav .nav-chip:hover {
+        background: var(--surface-muted);
+        border-color: var(--border-strong);
+      }
       .card {
         background: var(--surface);
         border: 1px solid var(--border);
@@ -459,6 +487,10 @@
       <div class="page-head">
         <h1>邮箱设置</h1>
         <p>管理多个邮箱账号，可随时切换 / 编辑 / 删除。</p>
+        <nav class="settings-nav">
+          <a class="nav-chip" href="/contacts" title="联系人簿">📇 通讯录</a>
+          <a class="nav-chip" href="/admin" id="nav_admin_link" style="display:none" title="用户管理（仅管理员）">👥 用户管理</a>
+        </nav>
       </div>
       <div class="runtime-strip" id="runtime_strip">
         <span class="runtime-pill" id="runtime_mode_pill">系统模式：加载中…</span>
@@ -898,6 +930,11 @@
         } catch (err) {
           return false;
         }
+        // Reveal admin-only quick-nav chips once we know the user's role.
+        try {
+          const adminLink = document.getElementById("nav_admin_link");
+          if (adminLink) adminLink.style.display = isAdmin() ? "" : "none";
+        } catch (_) {}
         return true;
       }
 
