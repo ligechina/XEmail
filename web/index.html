@@ -8887,26 +8887,23 @@
         );
       }
 
-      // Two-pass thread grouping.
-      //  Pass 1: header-based — group by source_message_id. Trust the wire
-      //          headers when they're present.
-      //  Pass 2: subject-based fallback — when In-Reply-To / References are
-      //          missing (which is the norm in our 163 IMAP data), merge
-      //          header-groups that share a normalized subject AND contain
-      //          at least one reply/forward email. This recovers the
-      //          conversation links that headers should have provided.
+      // Header-based thread grouping. Only emails that share an actual
+      // reply / forward relationship — via In-Reply-To or References headers
+      // (captured server-side as source_message_id) — land in the same bucket.
       //
-      // The resulting "rep" key for each thread is chosen deterministically
-      // so it stays stable across re-renders: prefer the header-group that
-      // contains a non-reply email (the conversation root), else fall back
-      // to the header-group containing the earliest email.
+      // Deliberately NOT subject-based: two unrelated emails that happen to
+      // share a normalized subject (same subject, different senders / to lists —
+      // e.g. a weekly "周报" sent to Alice and the same subject sent to Bob)
+      // must NOT merge. Without a real In-Reply-To / References link they
+      // represent different conversations; merging them loses the "与谁的通信"
+      // the user cares about in the list.
       //
-      // sentList (optional) — outgoing replies. The send route stamps each
-      // sent record with the parent inbox email's source_message_id, so
-      // threadKeyOf() lands them in the same bucket as the inbox email
-      // they replied to. They're rendered as separate cards in the merged
-      // detail view but do NOT speak for the list row (the row keeps the
-      // latest inbound email's metadata so the user sees who sent it).
+      // The bucket key is the lowercased source_message_id. For items that
+      // carry no link header, source_message_id falls back to the email's
+      // own message_id, so each stands alone in its own bucket. Sent records
+      // get stamped with the parent inbox email's source_message_id on send,
+      // so threadKeyOf() lands outgoing replies in the same bucket as the
+      // inbox email they replied to.
       function buildMergedInboxList(list, sentList) {
         const inboxItems = (list || []).map((e) => ({
           ...e,
@@ -8917,89 +8914,11 @@
           __record_type: "sent",
         }));
 
-        // Pass 1: header-based buckets, keyed by lowercased source_message_id
-        // (falling back to id:<uuid> for items missing every link header).
-        const buckets = new Map();
+        const finalBuckets = new Map();
         for (const item of [...inboxItems, ...sentItems]) {
           const key = threadKeyOf(item) || `id:${item.id}`;
-          if (!buckets.has(key)) buckets.set(key, []);
-          buckets.get(key).push(item);
-        }
-
-        // Pass 2: index header-buckets by normalized subject.
-        const bySubject = new Map(); // normSubject -> [bucketKey, ...]
-        for (const [key, items] of buckets.entries()) {
-          // Pick any item's subject — they should normalize to the same
-          // string anyway since they all belong to the same header thread.
-          // Prefer a non-reply subject for stability if one exists.
-          const repItem =
-            items.find((x) => !subjectIsReplyOrForward(x.subject)) || items[0];
-          const norm = threadSubjectSeed(repItem.subject).trim().toLowerCase();
-          if (!norm || norm === "(无主题)") continue;
-          if (!bySubject.has(norm)) bySubject.set(norm, []);
-          bySubject.get(norm).push(key);
-        }
-
-        // Pass 2 cont.: for each subject bucket with multiple header-groups,
-        // confirm there's reply evidence (i.e. at least one email looks like
-        // a Re:/Fwd:) before merging — otherwise distinct emails sharing a
-        // subject (e.g. weekly "周报") would be wrongly clustered.
-        const keyRemap = new Map(); // oldBucketKey -> repBucketKey
-        for (const [norm, keys] of bySubject.entries()) {
-          if (keys.length < 2) continue;
-          let hasReplyEvidence = false;
-          for (const k of keys) {
-            for (const e of buckets.get(k)) {
-              if (subjectIsReplyOrForward(e.subject)) {
-                hasReplyEvidence = true;
-                break;
-              }
-            }
-            if (hasReplyEvidence) break;
-          }
-          if (!hasReplyEvidence) continue;
-
-          // Pick rep key: prefer the bucket containing the earliest non-reply
-          // email (i.e. the conversation root). If no non-reply exists in
-          // any bucket of this subject, fall back to the bucket containing
-          // the overall earliest email.
-          let repKey = null;
-          let repTime = null;
-          for (const k of keys) {
-            for (const e of buckets.get(k)) {
-              if (!subjectIsReplyOrForward(e.subject)) {
-                const t = String(e.received_at || "");
-                if (repTime === null || t < repTime) {
-                  repTime = t;
-                  repKey = k;
-                }
-              }
-            }
-          }
-          if (!repKey) {
-            let earliestTime = null;
-            for (const k of keys) {
-              for (const e of buckets.get(k)) {
-                const t = String(e.received_at || "");
-                if (earliestTime === null || t < earliestTime) {
-                  earliestTime = t;
-                  repKey = k;
-                }
-              }
-            }
-          }
-          if (!repKey) continue;
-          for (const k of keys) {
-            if (k !== repKey) keyRemap.set(k, repKey);
-          }
-        }
-
-        // Apply remap → final buckets.
-        const finalBuckets = new Map();
-        for (const [key, items] of buckets.entries()) {
-          const rep = keyRemap.get(key) || key;
-          if (!finalBuckets.has(rep)) finalBuckets.set(rep, []);
-          for (const it of items) finalBuckets.get(rep).push(it);
+          if (!finalBuckets.has(key)) finalBuckets.set(key, []);
+          finalBuckets.get(key).push(item);
         }
 
         // Build merged display items.
