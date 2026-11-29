@@ -279,6 +279,10 @@ class PasswordReset(BaseModel):
 class AuthStatus(BaseModel):
     initialized: bool
     current_user: Optional[User] = None
+    # Whether POST /api/auth/register will accept new users. Mirrors the
+    # XEMAIL_ALLOW_PUBLIC_REGISTER env var on the server; the login page
+    # hides its "register" tab when this is False.
+    allow_public_register: bool = True
 
 
 # -------- spam classification prompts --------

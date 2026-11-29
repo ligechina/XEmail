@@ -314,6 +314,15 @@ _SESSION_COOKIE_OWNER_PATHS = frozenset(
     {"/api/auth/login", "/api/auth/logout", "/api/auth/setup", "/api/auth/register"}
 )
 
+# Public self-service registration gate. True = anyone who can reach the
+# login page can create a normal account; False = /api/auth/register returns
+# 403 and the login page hides its register tab (admins can still add users
+# through the admin panel). Default ON to preserve the local / desktop
+# experience; public deployments set XEMAIL_ALLOW_PUBLIC_REGISTER=0.
+_XEMAIL_ALLOW_PUBLIC_REGISTER = os.environ.get(
+    "XEMAIL_ALLOW_PUBLIC_REGISTER", "1"
+).strip().lower() in {"1", "true", "yes", "on"}
+
 
 @app.middleware("http")
 async def slide_session_cookie_expiry(request: Request, call_next):
@@ -519,7 +528,11 @@ def _now_iso() -> str:
 
 @app.get("/api/auth/status", response_model=AuthStatus)
 def auth_status(user: Optional[User] = Depends(optional_user)) -> AuthStatus:
-    return AuthStatus(initialized=has_any_user(), current_user=user)
+    return AuthStatus(
+        initialized=has_any_user(),
+        current_user=user,
+        allow_public_register=_XEMAIL_ALLOW_PUBLIC_REGISTER,
+    )
 
 
 @app.get("/api/auth/me", response_model=User)
@@ -552,7 +565,13 @@ def auth_setup(payload: UserRegister, response: Response) -> User:
 @app.post("/api/auth/register", response_model=User)
 def auth_register(payload: UserRegister, response: Response) -> User:
     """Self-service registration for a normal user. Disallowed before setup so
-    the system always has an admin first."""
+    the system always has an admin first; also gated by the
+    XEMAIL_ALLOW_PUBLIC_REGISTER env var so public deployments can close the
+    door (admins can still create users via the admin panel)."""
+    if not _XEMAIL_ALLOW_PUBLIC_REGISTER:
+        raise HTTPException(
+            status_code=403, detail="公开注册已关闭，请联系管理员开通账号。"
+        )
     if not has_any_user():
         raise HTTPException(status_code=409, detail="系统尚未初始化，请先设置管理员。")
     if get_user_by_username(payload.username):

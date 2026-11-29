@@ -432,6 +432,16 @@
             recoverInputFocus();
           } else {
             $("mode_auth").style.display = "block";
+            // Hide the "注册" tab when the server has disabled public
+            // registration (XEMAIL_ALLOW_PUBLIC_REGISTER=0). The form itself
+            // stays in the DOM (hidden by default) and the endpoint still
+            // returns 403, so even a user poking the UI won't get through.
+            if (s.allow_public_register === false) {
+              const regTab = document.querySelector(
+                '.tab[data-tab="register"]'
+              );
+              if (regTab) regTab.style.display = "none";
+            }
             recoverInputFocus();
           }
         } catch (err) {
