@@ -1972,10 +1972,14 @@
         }
       }
 
-      // Export helpers. We hit the GET endpoint, then stream the response
-      // into a Blob → data URL → anchor click dance so the file lands in
-      // ~/Downloads with a readable name. No external deps, works inside
-      // pywebview's bundled Chromium too.
+      // Export helpers. In the desktop app we route through pywebview's
+      // JS bridge so the user gets a native "Save As..." dialog and sees
+      // exactly where the file lands — WKWebView silently ignores the
+      // <a download="..."> attribute and navigates the whole window to
+      // the blob URL instead, which strands the user on a raw-JSON page
+      // with no back button. In a real browser (mobile Safari, server
+      // access), pywebview isn't there and the blob+anchor fallback
+      // works as expected.
       async function downloadJsonFromApi(url, suggestedName, btn, statusEl) {
         statusEl.classList.remove("error", "success");
         statusEl.innerHTML = "";
@@ -1988,7 +1992,24 @@
             const data = await res.json().catch(() => ({}));
             throw new Error(formatApiError(data) || `HTTP ${res.status}`);
           }
-          const blob = await res.blob();
+          const text = await res.text();
+
+          // Desktop (pywebview) path — native Save dialog, honest file path.
+          const pwv = window.pywebview && window.pywebview.api;
+          if (pwv && typeof pwv.save_text_file === "function") {
+            const savedPath = await pwv.save_text_file(text, suggestedName);
+            if (savedPath) {
+              statusEl.textContent = `已保存到 ${savedPath}`;
+              statusEl.classList.add("success");
+            } else {
+              statusEl.textContent = "已取消保存。";
+            }
+            return;
+          }
+
+          // Browser path — blob + anchor download. Safe here: Safari /
+          // Chrome / Firefox all honor the download attribute.
+          const blob = new Blob([text], { type: "application/json;charset=utf-8" });
           const dl = document.createElement("a");
           const objUrl = URL.createObjectURL(blob);
           dl.href = objUrl;

@@ -1348,6 +1348,51 @@ class JsApi:
             return str(result[0]) if result else None
         return str(result)
 
+    def save_text_file(
+        self,
+        content: str,
+        suggested_name: str,
+        default_dir: Optional[str] = None,
+    ) -> Optional[str]:
+        """Pop a native "Save As..." dialog seeded with `suggested_name`
+        and write `content` (UTF-8 text) to the chosen path. Used by
+        the settings page's export buttons: WKWebView doesn't honor the
+        `<a download="...">` hint, so clicking the browser-style download
+        link silently navigates the window to the blob URL and leaves
+        the user stranded on a raw-JSON page with no back button.
+        Routing through this method gives us a real Save dialog and
+        keeps the UI alive.
+
+        Returns the absolute save path on success, None if the user
+        cancelled or the write failed. JSON/text content only — binary
+        would need base64 encoding since the JS bridge sends strings."""
+        import webview  # type: ignore
+        win = self._window
+        if win is None:
+            return None
+        start_dir = default_dir or str(Path.home() / "Downloads")
+        safe_name = (suggested_name or "download.json").strip() or "download.json"
+        try:
+            result = win.create_file_dialog(
+                webview.SAVE_DIALOG,
+                directory=start_dir,
+                save_filename=safe_name,
+            )
+        except Exception:
+            return None
+        if not result:
+            return None
+        target = result if isinstance(result, str) else (
+            str(result[0]) if result else None
+        )
+        if not target:
+            return None
+        try:
+            Path(target).write_text(content or "", encoding="utf-8")
+        except OSError:
+            return None
+        return str(target)
+
 
 def run() -> None:
     try:
