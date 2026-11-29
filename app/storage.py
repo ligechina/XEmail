@@ -1321,97 +1321,308 @@ def list_sent_for_account(account_id: str) -> List[Dict[str, Any]]:
 
 # ── prompts / folders import + replace ──────────────────────────────────
 
-def import_prompts_for_account(
+class ImportConflictError(Exception):
+    """Raised by the per-account import helpers when the incoming file's
+    content clashes with what's already stored for this account.
+
+    `conflicts` is a list of structured entries like
+      {"kind": "prompt", "name": "...", "existing": "...", "incoming": "..."}
+    the route layer serializes to the response body so the UI can show
+    the user exactly what collided.
+    """
+
+    def __init__(self, conflicts: List[Dict[str, Any]]):
+        super().__init__(f"{len(conflicts)} import conflict(s)")
+        self.conflicts = list(conflicts)
+
+
+def _norm(x: Any) -> str:
+    """Normalize a string field for conflict comparison: strip + collapse
+    nothing-but-whitespace to empty. Ignores case? No — identifiers like
+    prompt `name` are user-facing labels, case matters."""
+    return (x or "").strip() if isinstance(x, (str, bytes)) else ""
+
+
+def _prompt_content_signature(p: Dict[str, Any]) -> tuple:
+    """Fields that define "two prompts say the same thing". Name is the
+    identity key; text + target_folder together are the payload. Metadata
+    (id, user_id, created_at, updated_at) is intentionally ignored so a
+    round-trip through export → import doesn't appear to conflict just
+    because timestamps differ."""
+    return (_norm(p.get("text")), _norm(p.get("target_folder")))
+
+
+def _rule_content_signature(r: Dict[str, Any]) -> tuple:
+    """Content signature for a fixed rule. `program` is server-regenerated
+    from `nl_text`, so comparing it would create spurious conflicts from
+    DeepSeek's non-deterministic output."""
+    return (
+        _norm(r.get("nl_text")),
+        _norm(r.get("target_folder")),
+        bool(r.get("mark_important")),
+        bool(r.get("unmark_important")),
+    )
+
+
+def _field_config_content_signature(fc: Dict[str, Any]) -> tuple:
+    """Everything that matters in a field config is the include_* flags
+    plus body_char_cap. Keys starting with '_' are internal scratch."""
+    return tuple(sorted(
+        (k, v) for k, v in fc.items() if not str(k).startswith("_")
+    ))
+
+
+def preview_prompts_import_for_account(
     account_id: str, data: Dict[str, Any]
-) -> Dict[str, int]:
-    """Per-account import. Replaces THIS account's prompts / fixed_rules /
-    experiences / field_config with whatever's in `data`, leaving other
-    accounts and the global system prompt untouched.
+) -> Dict[str, Any]:
+    """Dry-run: compare `data` against what's stored for this account and
+    report what would happen on import. Mutates nothing.
 
-    Imported items are stripped of their original `account_id` and `id`,
-    then re-tagged with `account_id = account_id` and fresh ids.
-
-    `field_configs` (if any) — first non-empty entry is taken and written
-    under this account's slot. `system` is intentionally ignored — global.
-
-    Returns counts: {items, fixed_rules, experiences, field_configs}.
+    Returns:
+        {
+          "conflicts":   [...],  # same-name items with different content
+          "add":         {"items": [...], "fixed_rules": [...],
+                          "experiences": [...], "field_config": {...}|None},
+          "identical":   {"items": n, "fixed_rules": n,
+                          "experiences": n, "field_config": bool},
+        }
     """
     if not account_id:
         raise ValueError("account_id 不能为空")
     if not isinstance(data, dict):
         raise ValueError("prompts.json 顶层必须是一个对象 / dict")
 
-    def _retag(seq: Any) -> List[Dict[str, Any]]:
-        if not isinstance(seq, list):
-            return []
-        out: List[Dict[str, Any]] = []
-        for item in seq:
-            if not isinstance(item, dict):
-                continue
-            copy = dict(item)
-            copy["account_id"] = account_id
-            copy.pop("id", None)
-            out.append(copy)
-        return out
+    existing_prompts_by_name: Dict[str, Dict[str, Any]] = {}
+    existing_nameless_prompt_sigs: set = set()
+    for p in list_prompts_for_account(account_id):
+        name = _norm(p.get("name"))
+        if name:
+            existing_prompts_by_name[name] = p
+        else:
+            existing_nameless_prompt_sigs.add(_prompt_content_signature(p))
 
-    new_items = _retag(data.get("items"))
-    new_rules = _retag(data.get("fixed_rules"))
-    new_experiences = _retag(data.get("experiences"))
+    existing_rules_by_name: Dict[str, Dict[str, Any]] = {}
+    existing_nameless_rule_sigs: set = set()
+    for r in list_fixed_rules_for_account(account_id):
+        name = _norm(r.get("name"))
+        if name:
+            existing_rules_by_name[name] = r
+        else:
+            existing_nameless_rule_sigs.add(_rule_content_signature(r))
+
+    existing_exp_texts: set = {
+        _norm(e.get("text")) for e in list_experiences_for_account(account_id)
+    }
+
+    existing_field_config = read_field_config_for_account(account_id)
+
+    conflicts: List[Dict[str, Any]] = []
+    add_items: List[Dict[str, Any]] = []
+    add_rules: List[Dict[str, Any]] = []
+    add_exps: List[Dict[str, Any]] = []
+    add_field_config: Optional[Dict[str, Any]] = None
+    identical_items = 0
+    identical_rules = 0
+    identical_exps = 0
+    identical_field_config = False
+
+    for p in (data.get("items") or []):
+        if not isinstance(p, dict):
+            continue
+        name = _norm(p.get("name"))
+        if name:
+            existing = existing_prompts_by_name.get(name)
+            if existing is None:
+                add_items.append(p)
+            elif _prompt_content_signature(existing) == _prompt_content_signature(p):
+                identical_items += 1
+            else:
+                conflicts.append({
+                    "kind": "prompt",
+                    "name": name,
+                    "existing": _norm(existing.get("text"))[:200],
+                    "incoming": _norm(p.get("text"))[:200],
+                })
+        else:
+            if _prompt_content_signature(p) in existing_nameless_prompt_sigs:
+                identical_items += 1
+            else:
+                add_items.append(p)
+
+    for r in (data.get("fixed_rules") or []):
+        if not isinstance(r, dict):
+            continue
+        name = _norm(r.get("name"))
+        if name:
+            existing = existing_rules_by_name.get(name)
+            if existing is None:
+                add_rules.append(r)
+            elif _rule_content_signature(existing) == _rule_content_signature(r):
+                identical_rules += 1
+            else:
+                conflicts.append({
+                    "kind": "fixed_rule",
+                    "name": name,
+                    "existing": _norm(existing.get("nl_text"))[:200],
+                    "incoming": _norm(r.get("nl_text"))[:200],
+                })
+        else:
+            if _rule_content_signature(r) in existing_nameless_rule_sigs:
+                identical_rules += 1
+            else:
+                add_rules.append(r)
+
+    for e in (data.get("experiences") or []):
+        if not isinstance(e, dict):
+            continue
+        text = _norm(e.get("text"))
+        if not text:
+            continue
+        if text in existing_exp_texts:
+            identical_exps += 1
+        else:
+            add_exps.append(e)
+            existing_exp_texts.add(text)  # de-dupe within the incoming file too
 
     fc_raw = data.get("field_configs")
-    new_field_config: Optional[Dict[str, Any]] = None
+    incoming_fc: Optional[Dict[str, Any]] = None
     if isinstance(fc_raw, dict) and fc_raw:
         for v in fc_raw.values():
             if isinstance(v, dict):
-                new_field_config = dict(v)
+                incoming_fc = dict(v)
                 break
-
-    with _write_txn() as conn:
-        conn.execute("DELETE FROM prompts WHERE account_id = ?", (account_id,))
-        conn.execute("DELETE FROM fixed_rules WHERE account_id = ?", (account_id,))
-        conn.execute("DELETE FROM experiences WHERE account_id = ?", (account_id,))
-        for p in new_items:
-            p["id"] = _new_prompt_id()
-            conn.execute(
-                "INSERT INTO prompts (id, account_id, data_json) VALUES (?, ?, ?)",
-                (p["id"], account_id, json.dumps(p, ensure_ascii=False)),
-            )
-        for ord_, r in enumerate(new_rules):
-            r["id"] = _new_rule_id()
-            conn.execute(
-                "INSERT INTO fixed_rules (id, account_id, ord, data_json) "
-                "VALUES (?, ?, ?, ?)",
-                (r["id"], account_id, ord_, json.dumps(r, ensure_ascii=False)),
-            )
-        for x in new_experiences:
-            x["id"] = _new_experience_id()
-            conn.execute(
-                "INSERT INTO experiences (id, account_id, data_json) VALUES (?, ?, ?)",
-                (x["id"], account_id, json.dumps(x, ensure_ascii=False)),
-            )
-        if new_field_config is not None:
-            conn.execute(
-                "INSERT OR REPLACE INTO field_configs (account_id, data_json) "
-                "VALUES (?, ?)",
-                (account_id, json.dumps(new_field_config, ensure_ascii=False)),
-            )
+    if incoming_fc is not None:
+        if existing_field_config is None:
+            add_field_config = incoming_fc
+        elif (_field_config_content_signature(existing_field_config)
+              == _field_config_content_signature(incoming_fc)):
+            identical_field_config = True
+        else:
+            conflicts.append({
+                "kind": "field_config",
+                "name": "字段配置",
+                "existing": "已有一套字段配置",
+                "incoming": "导入文件中的字段配置与现有不同",
+            })
 
     return {
-        "items": len(new_items),
-        "fixed_rules": len(new_rules),
-        "experiences": len(new_experiences),
-        "field_configs": 1 if new_field_config is not None else 0,
+        "conflicts": conflicts,
+        "add": {
+            "items": add_items,
+            "fixed_rules": add_rules,
+            "experiences": add_exps,
+            "field_config": add_field_config,
+        },
+        "identical": {
+            "items": identical_items,
+            "fixed_rules": identical_rules,
+            "experiences": identical_exps,
+            "field_config": identical_field_config,
+        },
     }
 
 
-def import_folders_for_account(
+def _retag_for_insert(item: Dict[str, Any], account_id: str) -> Dict[str, Any]:
+    copy = dict(item)
+    copy["account_id"] = account_id
+    copy.pop("id", None)
+    return copy
+
+
+def import_prompts_for_account(
     account_id: str, data: Dict[str, Any]
 ) -> Dict[str, int]:
-    """Per-account folders import. Accepts either the export shape
-    `{<acc_id>: ["A", "B/sub", ...]}` or a bare list `["A", "B/sub", ...]`."""
+    """Per-account MERGE import. Refuses the whole file if any entry in
+    `data` has the same identifier (prompt / fixed-rule `name` or the
+    singleton field config) as an existing local entry but DIFFERENT
+    content — the caller catches `ImportConflictError` and surfaces the
+    collision to the user. Otherwise adds the new / changed items and
+    leaves existing data alone.
+
+    Identical items (same name + same payload) are counted as "skipped"
+    and not re-inserted, so re-importing the same file is idempotent.
+    Experiences are content-keyed (by `text`) and never conflict — new
+    text gets appended, duplicate text is skipped.
+
+    Returns a summary: {added_*, skipped_*}.
+    """
+    plan = preview_prompts_import_for_account(account_id, data)
+    if plan["conflicts"]:
+        raise ImportConflictError(plan["conflicts"])
+
+    adds = plan["add"]
+    with _write_txn() as conn:
+        # Prompts don't have an `ord` column; INSERT order drives rowid.
+        for p in adds["items"]:
+            tagged = _retag_for_insert(p, account_id)
+            tagged["id"] = _new_prompt_id()
+            conn.execute(
+                "INSERT INTO prompts (id, account_id, data_json) VALUES (?, ?, ?)",
+                (tagged["id"], account_id, json.dumps(tagged, ensure_ascii=False)),
+            )
+        # Fixed rules: append at end of this account's ord sequence.
+        next_ord_row = conn.execute(
+            "SELECT COALESCE(MAX(ord), -1) + 1 FROM fixed_rules WHERE account_id = ?",
+            (account_id,),
+        ).fetchone()
+        next_ord = int(next_ord_row[0]) if next_ord_row else 0
+        for r in adds["fixed_rules"]:
+            tagged = _retag_for_insert(r, account_id)
+            tagged["id"] = _new_rule_id()
+            conn.execute(
+                "INSERT INTO fixed_rules (id, account_id, ord, data_json) "
+                "VALUES (?, ?, ?, ?)",
+                (tagged["id"], account_id, next_ord, json.dumps(tagged, ensure_ascii=False)),
+            )
+            next_ord += 1
+        for e in adds["experiences"]:
+            tagged = _retag_for_insert(e, account_id)
+            tagged["id"] = _new_experience_id()
+            conn.execute(
+                "INSERT INTO experiences (id, account_id, data_json) VALUES (?, ?, ?)",
+                (tagged["id"], account_id, json.dumps(tagged, ensure_ascii=False)),
+            )
+        if adds["field_config"] is not None:
+            conn.execute(
+                "INSERT OR REPLACE INTO field_configs (account_id, data_json) "
+                "VALUES (?, ?)",
+                (account_id, json.dumps(adds["field_config"], ensure_ascii=False)),
+            )
+
+    skipped = plan["identical"]
+    return {
+        "added_items": len(adds["items"]),
+        "added_fixed_rules": len(adds["fixed_rules"]),
+        "added_experiences": len(adds["experiences"]),
+        "added_field_config": 1 if adds["field_config"] is not None else 0,
+        "skipped_identical_items": skipped["items"],
+        "skipped_identical_fixed_rules": skipped["fixed_rules"],
+        "skipped_identical_experiences": skipped["experiences"],
+        "skipped_identical_field_config": 1 if skipped["field_config"] else 0,
+    }
+
+
+def export_prompts_for_account(account_id: str) -> Dict[str, Any]:
+    """Build a prompts.json-shaped dict for THIS account only. The output
+    can be fed straight back into import_prompts_for_account() on any
+    installation — the id/account_id fields are kept for debugging but
+    import re-tags them. Field config goes under a single-key dict keyed
+    by this account id, matching the format the legacy admin export used."""
     if not account_id:
         raise ValueError("account_id 不能为空")
+    out: Dict[str, Any] = {
+        "items": list_prompts_for_account(account_id),
+        "fixed_rules": list_fixed_rules_for_account(account_id),
+        "experiences": list_experiences_for_account(account_id),
+    }
+    fc = read_field_config_for_account(account_id)
+    out["field_configs"] = {account_id: fc} if fc is not None else {}
+    return out
 
+
+def _collect_folder_names(data: Any) -> List[str]:
+    """Flatten the import shape ({<acc_id>: [...]} or bare [...]) into a
+    de-duplicated name list, preserving order of first appearance."""
     collected: List[str] = []
     if isinstance(data, list):
         for f in data:
@@ -1426,23 +1637,89 @@ def import_folders_for_account(
                     collected.append(f.strip())
     else:
         raise ValueError("folders.json 顶层必须是对象 / 数组")
-
     seen: set = set()
-    deduped: List[str] = []
+    out: List[str] = []
     for f in collected:
         if f in seen:
             continue
         seen.add(f)
-        deduped.append(f)
+        out.append(f)
+    return out
 
-    with _write_txn() as conn:
-        conn.execute("DELETE FROM folders WHERE account_id = ?", (account_id,))
-        for ord_, name in enumerate(deduped):
-            conn.execute(
-                "INSERT INTO folders (account_id, name, ord) VALUES (?, ?, ?)",
-                (account_id, name, ord_),
-            )
-    return {"total_folders": len(deduped)}
+
+def preview_folders_import_for_account(
+    account_id: str, data: Any
+) -> Dict[str, Any]:
+    """Dry-run for folder import. A folder is identified by its name, so
+    two folders with the same name are the same folder — never a real
+    conflict. Returns which names would be added vs. already present.
+    Mutates nothing."""
+    if not account_id:
+        raise ValueError("account_id 不能为空")
+    incoming = _collect_folder_names(data)
+    existing_raw = [
+        r[0] for r in _get_conn().execute(
+            "SELECT name FROM folders WHERE account_id = ? ORDER BY ord",
+            (account_id,),
+        )
+    ]
+    existing_set = set(existing_raw)
+    to_add = [n for n in incoming if n not in existing_set]
+    identical = [n for n in incoming if n in existing_set]
+    return {
+        "conflicts": [],  # folder names can't truly conflict — same name = same folder
+        "add": to_add,
+        "identical": identical,
+    }
+
+
+def import_folders_for_account(
+    account_id: str, data: Any
+) -> Dict[str, int]:
+    """Per-account folders MERGE import. Accepts either the export shape
+    `{<acc_id>: ["A", "B/sub", ...]}` or a bare list `["A", "B/sub"]`.
+
+    Folders are identified by name; same name = same folder, so this call
+    never conflicts — it only appends names that aren't already in the
+    account's folder list. Existing folders keep their position; new
+    folders go at the end in the order they appeared in the file.
+    """
+    plan = preview_folders_import_for_account(account_id, data)
+    adds = plan["add"]
+    if adds:
+        with _write_txn() as conn:
+            next_ord_row = conn.execute(
+                "SELECT COALESCE(MAX(ord), -1) + 1 FROM folders WHERE account_id = ?",
+                (account_id,),
+            ).fetchone()
+            ord_ = int(next_ord_row[0]) if next_ord_row else 0
+            for name in adds:
+                conn.execute(
+                    "INSERT INTO folders (account_id, name, ord) VALUES (?, ?, ?)",
+                    (account_id, name, ord_),
+                )
+                ord_ += 1
+    return {
+        "added_folders": len(adds),
+        "skipped_identical_folders": len(plan["identical"]),
+    }
+
+
+def export_folders_for_account(account_id: str) -> Dict[str, List[str]]:
+    """Build a folders.json-shaped dict for THIS account only. Output
+    shape mirrors what the import endpoint accepts, so a round trip is
+    just download → upload. Only user-created folders are exported;
+    built-in defaults (重要 / 垃圾邮件 / ...) are reconstituted at read
+    time from DEFAULT_FOLDERS and don't belong in the export."""
+    if not account_id:
+        raise ValueError("account_id 不能为空")
+    names = [
+        r[0] for r in _get_conn().execute(
+            "SELECT name FROM folders WHERE account_id = ? ORDER BY ord",
+            (account_id,),
+        )
+    ]
+    return {account_id: names}
 
 
 def replace_prompts_file(data: Dict[str, Any]) -> Dict[str, int]:

@@ -208,6 +208,9 @@ from app.storage import (
     read_drafts,
     read_desktop_settings,
     read_emails,
+    ImportConflictError,
+    export_folders_for_account,
+    export_prompts_for_account,
     import_folders_for_account,
     import_prompts_for_account,
     read_field_config_for_account,
@@ -1038,17 +1041,56 @@ async def import_prompts_for_account_endpoint(
     file: UploadFile = File(...),
     user: User = Depends(current_user),
 ) -> Dict[str, Any]:
-    """Import prompts / fixed rules / experiences / field config from a
-    prompts.json file and attach them to THIS account. Replaces the
-    account's existing entries; other accounts and the global system
-    prompt are untouched. Only the account owner (or admin) may import."""
+    """Merge-import prompts / fixed rules / experiences / field config
+    from a prompts.json file into THIS account. On any conflict (same
+    name, different content) nothing is written — the response body
+    lists the clashing entries so the user can reconcile them and
+    retry. Non-conflicting items are appended; items identical to what
+    is already stored are skipped. Only the account owner (or admin)
+    may import. Other accounts and the global system prompt are never
+    touched."""
     _assert_owner_or_admin(account_id, user)
     data = await _read_uploaded_json(file, max_bytes=5 * 1024 * 1024)
     try:
         summary = import_prompts_for_account(account_id, data)
+    except ImportConflictError as exc:
+        # 409 Conflict + structured `conflicts` so the UI can render the
+        # clash list. `detail` stays string so FastAPI's default error
+        # renderer / older client versions still see something readable.
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "导入文件与本账号已有设置冲突，未做任何修改。",
+                "conflicts": exc.conflicts,
+            },
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"status": "ok", "summary": summary}
+
+
+@app.get("/api/accounts/{account_id}/export/prompts")
+def export_prompts_for_account_endpoint(
+    account_id: str,
+    user: User = Depends(current_user),
+) -> Response:
+    """Download this account's prompts / fixed rules / experiences /
+    field config as a prompts.json file that can be re-imported (here or
+    on another installation). Only the account owner (or admin) may
+    export; the global system prompt is intentionally omitted — it's
+    outside the per-account surface."""
+    _assert_owner_or_admin(account_id, user)
+    try:
+        payload = export_prompts_for_account(account_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    filename = f"xemail-prompts-{account_id}.json"
+    return Response(
+        content=body,
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.post("/api/accounts/{account_id}/import/folders")
@@ -1057,11 +1099,12 @@ async def import_folders_for_account_endpoint(
     file: UploadFile = File(...),
     user: User = Depends(current_user),
 ) -> Dict[str, Any]:
-    """Import a folder list and attach it to THIS account, replacing the
-    account's existing folder list. Accepts either the standard
-    `{account_id: [...]}` export shape (every value is flattened + deduped
-    into the target account) or a bare `[...]` list. Other accounts'
-    folder lists are untouched."""
+    """Merge-import a folder list into THIS account. Accepts either the
+    standard `{account_id: [...]}` export shape or a bare `[...]` list.
+    Existing folders keep their positions; names already present are
+    skipped; new names are appended at the end. Folder names are the
+    identity, so there's no "conflict" case — same name = same folder.
+    Other accounts' folder lists are untouched."""
     _assert_owner_or_admin(account_id, user)
     data = await _read_uploaded_json(file, max_bytes=1 * 1024 * 1024)
     try:
@@ -1069,6 +1112,29 @@ async def import_folders_for_account_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"status": "ok", "summary": summary}
+
+
+@app.get("/api/accounts/{account_id}/export/folders")
+def export_folders_for_account_endpoint(
+    account_id: str,
+    user: User = Depends(current_user),
+) -> Response:
+    """Download this account's user-created folder list. Built-in default
+    folders (重要 / 垃圾邮件 / 未分类 / ...) are omitted — they're
+    reconstituted at read time by the server, so shipping them in the
+    export would create false duplicates on re-import."""
+    _assert_owner_or_admin(account_id, user)
+    try:
+        payload = export_folders_for_account(account_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    body = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    filename = f"xemail-folders-{account_id}.json"
+    return Response(
+        content=body,
+        media_type="application/json; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.get("/api/system/mode", response_model=SystemModeStatus)

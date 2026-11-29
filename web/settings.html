@@ -797,16 +797,21 @@
         </div>
       </div>
 
-      <!-- 导入分类设置：作用于本账号，需要账号已经保存（有 id）后才能上传。
-           创建新账号时（editingId === null）整张卡片隐藏，避免上传后找不到归属。 -->
+      <!-- 导入/导出分类设置：作用于本账号，需要账号已经保存（有 id）后才能用。
+           创建新账号时（editingId === null）整张卡片隐藏，避免上传/下载后找不到归属。 -->
       <div class="card" id="account_import_card" style="display: none">
-        <h2>导入分类设置 <span style="font-size:11px;font-weight:500;color:var(--text-muted);margin-left:6px">仅作用于当前账号</span></h2>
+        <h2>导入 / 导出分类设置 <span style="font-size:11px;font-weight:500;color:var(--text-muted);margin-left:6px">仅作用于当前账号</span></h2>
         <details class="help">
           <summary>说明</summary>
           <div class="help-body">
-            从备份或另一台机器导出的 <code>prompts.json</code> / <code>folders.json</code> 文件还原本账号的智能分类设置和文件夹结构。
-            <strong>导入会替换当前账号的对应数据</strong>（其它账号、全局系统提示均不受影响），不可撤销，请先备份。
-            导入时会自动把文件里的 <code>account_id</code> 重新指向当前账号，所以无需担心来源机器的账号 ID 与本机不一致。
+            <p><strong>导出</strong>：把本账号的用户提示 / 固定规则 / 经验 / 字段配置 / 自定义文件夹下载为 JSON 文件，以便备份或迁移到别的机器 / 服务器。</p>
+            <p><strong>导入</strong>：从备份或另一台机器的导出文件把这些设置合并进本账号，<strong>采用"冲突即拒绝"策略</strong>：</p>
+            <ul style="margin:4px 0 0 20px;padding:0">
+              <li>导入文件里的条目,如果本账号<strong>还没有</strong>同名/同内容的 —— 追加进来;</li>
+              <li>如果本账号<strong>已有</strong>并且内容完全相同 —— 跳过(幂等);</li>
+              <li>如果本账号<strong>已有同名(或同类别,如字段配置)</strong>但内容<strong>不同</strong> —— 整个导入<strong>全部不执行</strong>,会列出冲突项让你决定是改本机设置还是改导入文件后重新导入。</li>
+            </ul>
+            <p style="margin-top:6px">文件里的 <code>account_id</code> 会在导入时自动重定向到本账号,源机器的账号 ID 与本机不同无妨。全局系统提示、其它账号的设置都不会被动到。</p>
           </div>
         </details>
 
@@ -823,6 +828,15 @@
               >
                 导入 prompts.json
               </button>
+              <button
+                class="btn btn-ghost"
+                type="button"
+                id="btn_export_prompts"
+                onclick="exportPrompts()"
+                title="下载本账号的 prompts.json"
+              >
+                ↓ 导出 prompts.json
+              </button>
             </div>
             <div class="status-line" id="import_prompts_status"></div>
           </div>
@@ -838,6 +852,15 @@
                 onclick="importFolders()"
               >
                 导入 folders.json
+              </button>
+              <button
+                class="btn btn-ghost"
+                type="button"
+                id="btn_export_folders"
+                onclick="exportFolders()"
+                title="下载本账号的 folders.json"
+              >
+                ↓ 导出 folders.json
               </button>
             </div>
             <div class="status-line" id="import_folders_status"></div>
@@ -1738,11 +1761,50 @@
         return (acc && (acc.label || acc.settings?.sender_email)) || t("当前账号");
       }
 
+      // Render a 409-conflict detail block into the status line. The
+      // server sends `detail = {message, conflicts: [...]}`; we format it
+      // as a short message + bullet list so the user sees exactly which
+      // names clashed and what was different about them.
+      function renderImportConflicts(statusEl, data) {
+        statusEl.innerHTML = "";
+        statusEl.classList.add("error");
+        const d = (data && data.detail) || {};
+        const header = document.createElement("div");
+        header.textContent = d.message || "导入文件与本账号现有设置冲突，未做任何修改。";
+        header.style.fontWeight = "600";
+        statusEl.appendChild(header);
+        const list = document.createElement("ul");
+        list.style.margin = "4px 0 0 20px";
+        list.style.padding = "0";
+        list.style.fontWeight = "400";
+        const kindLabel = {
+          prompt: "用户提示",
+          fixed_rule: "固定规则",
+          field_config: "字段配置",
+        };
+        (d.conflicts || []).forEach((c) => {
+          const li = document.createElement("li");
+          const k = kindLabel[c.kind] || c.kind || "项";
+          const name = c.name ? `「${c.name}」` : "";
+          li.textContent = `${k}${name}：本机="${c.existing}" vs. 导入="${c.incoming}"`;
+          li.style.marginBottom = "2px";
+          list.appendChild(li);
+        });
+        statusEl.appendChild(list);
+        const hint = document.createElement("div");
+        hint.style.marginTop = "6px";
+        hint.style.fontSize = "12px";
+        hint.style.color = "var(--text-muted)";
+        hint.textContent = "请到主页面「智能分类设置」里修改本机的冲突项（或改导入文件后重试）。";
+        statusEl.appendChild(hint);
+      }
+
       async function importPrompts() {
         const input = $("import_prompts_file");
         const btn = $("btn_import_prompts");
         const statusEl = $("import_prompts_status");
         statusEl.classList.remove("error", "success");
+        statusEl.innerHTML = "";
         const lang = I18n.getLang();
         if (!editingId) {
           statusEl.textContent = t("请先保存账号后再导入。");
@@ -1757,9 +1819,10 @@
         }
         const confMsg = lang === "en"
           ? `Import "${f.name}" into account "${currentAccountLabel()}"?\n` +
-            "This account's existing prompts, fixed rules, experience and field configs will be replaced; other accounts and the global system prompt are not affected.\nThis action cannot be undone."
-          : `确认把「${f.name}」导入到账号「${currentAccountLabel()}」？\n` +
-            "本账号现有的用户提示、固定规则、经验、字段配置将被替换；其它账号与全局系统提示不受影响。\n该操作不可撤销。";
+            "New items will be added; items identical to what's already stored are skipped. " +
+            "If any same-named item has different content the import is refused and no changes are made."
+          : `确认把「${f.name}」合并导入到账号「${currentAccountLabel()}」？\n` +
+            "新条目会追加；与本机完全相同的条目会跳过。若同名条目内容不同,将整个拒绝导入,不做任何修改。";
         if (!window.confirm(confMsg)) return;
         const oldText = btn.textContent;
         btn.disabled = true;
@@ -1776,13 +1839,26 @@
             }
           );
           const data = await res.json().catch(() => ({}));
+          if (res.status === 409) {
+            renderImportConflicts(statusEl, data);
+            return;
+          }
           if (!res.ok) throw new Error(formatApiError(data) || `HTTP ${res.status}`);
           const s = data.summary || {};
-          statusEl.textContent = lang === "en"
-            ? `Import succeeded: ${s.items ?? 0} prompts / ${s.fixed_rules ?? 0} fixed rules / ${s.experiences ?? 0} experiences` +
-              (s.field_configs ? " / field configs overwritten" : "")
-            : `导入成功：${s.items ?? 0} 条提示 / ${s.fixed_rules ?? 0} 条固定规则 / ${s.experiences ?? 0} 条经验` +
-              (s.field_configs ? " / 已覆盖字段配置" : "");
+          const addedParts = [
+            `${s.added_items ?? 0} 条提示`,
+            `${s.added_fixed_rules ?? 0} 条固定规则`,
+            `${s.added_experiences ?? 0} 条经验`,
+          ];
+          if (s.added_field_config) addedParts.push("字段配置");
+          const skippedTotal =
+            (s.skipped_identical_items ?? 0) +
+            (s.skipped_identical_fixed_rules ?? 0) +
+            (s.skipped_identical_experiences ?? 0) +
+            (s.skipped_identical_field_config ?? 0);
+          statusEl.textContent =
+            `导入完成：新增 ${addedParts.join(" / ")}` +
+            (skippedTotal > 0 ? ` · 已跳过 ${skippedTotal} 条重复项` : "");
           statusEl.classList.add("success");
           input.value = "";
         } catch (err) {
@@ -1799,6 +1875,7 @@
         const btn = $("btn_import_folders");
         const statusEl = $("import_folders_status");
         statusEl.classList.remove("error", "success");
+        statusEl.innerHTML = "";
         const lang = I18n.getLang();
         if (!editingId) {
           statusEl.textContent = t("请先保存账号后再导入。");
@@ -1813,9 +1890,9 @@
         }
         const confMsg = lang === "en"
           ? `Import "${f.name}" into account "${currentAccountLabel()}"?\n` +
-            "This account's existing folder list will be replaced; other accounts are not affected.\nThis action cannot be undone."
-          : `确认把「${f.name}」导入到账号「${currentAccountLabel()}」？\n` +
-            "本账号现有的文件夹列表将被替换；其它账号不受影响。\n该操作不可撤销。";
+            "Folder names already present are skipped; new names are appended."
+          : `确认把「${f.name}」合并导入到账号「${currentAccountLabel()}」？\n` +
+            "已存在的同名文件夹会跳过;新名字追加到末尾。";
         if (!window.confirm(confMsg)) return;
         const oldText = btn.textContent;
         btn.disabled = true;
@@ -1834,9 +1911,11 @@
           const data = await res.json().catch(() => ({}));
           if (!res.ok) throw new Error(formatApiError(data) || `HTTP ${res.status}`);
           const s = data.summary || {};
-          statusEl.textContent = lang === "en"
-            ? `Import succeeded: ${s.total_folders ?? 0} folders (attached to this account).`
-            : `导入成功：${s.total_folders ?? 0} 个文件夹（已附加到本账号）。`;
+          const added = s.added_folders ?? 0;
+          const skipped = s.skipped_identical_folders ?? 0;
+          statusEl.textContent =
+            `导入完成：新增 ${added} 个文件夹` +
+            (skipped > 0 ? ` · 已跳过 ${skipped} 个重名` : "");
           statusEl.classList.add("success");
           input.value = "";
         } catch (err) {
@@ -1846,6 +1925,74 @@
           btn.disabled = false;
           btn.textContent = oldText;
         }
+      }
+
+      // Export helpers. We hit the GET endpoint, then stream the response
+      // into a Blob → data URL → anchor click dance so the file lands in
+      // ~/Downloads with a readable name. No external deps, works inside
+      // pywebview's bundled Chromium too.
+      async function downloadJsonFromApi(url, suggestedName, btn, statusEl) {
+        statusEl.classList.remove("error", "success");
+        statusEl.innerHTML = "";
+        const oldText = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = t("导出中…");
+        try {
+          const res = await fetch(url, { credentials: "same-origin" });
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            throw new Error(formatApiError(data) || `HTTP ${res.status}`);
+          }
+          const blob = await res.blob();
+          const dl = document.createElement("a");
+          const objUrl = URL.createObjectURL(blob);
+          dl.href = objUrl;
+          dl.download = suggestedName;
+          document.body.appendChild(dl);
+          dl.click();
+          document.body.removeChild(dl);
+          setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
+          statusEl.textContent = `已下载 ${suggestedName}`;
+          statusEl.classList.add("success");
+        } catch (err) {
+          statusEl.textContent = t("导出失败：") + (err.message || t("未知错误"));
+          statusEl.classList.add("error");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = oldText;
+        }
+      }
+
+      async function exportPrompts() {
+        const btn = $("btn_export_prompts");
+        const statusEl = $("import_prompts_status");
+        if (!editingId) {
+          statusEl.textContent = t("请先保存账号后再导出。");
+          statusEl.classList.add("error");
+          return;
+        }
+        await downloadJsonFromApi(
+          `/api/accounts/${encodeURIComponent(editingId)}/export/prompts`,
+          `xemail-prompts-${editingId}.json`,
+          btn,
+          statusEl,
+        );
+      }
+
+      async function exportFolders() {
+        const btn = $("btn_export_folders");
+        const statusEl = $("import_folders_status");
+        if (!editingId) {
+          statusEl.textContent = t("请先保存账号后再导出。");
+          statusEl.classList.add("error");
+          return;
+        }
+        await downloadJsonFromApi(
+          `/api/accounts/${encodeURIComponent(editingId)}/export/folders`,
+          `xemail-folders-${editingId}.json`,
+          btn,
+          statusEl,
+        );
       }
 
     </script>
