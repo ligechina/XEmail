@@ -469,6 +469,89 @@
       .drawer-action.secondary { color: var(--text-muted); }
       .drawer-action.danger { color: var(--danger); }
 
+      /* ========== Bottom sheet (importance reason, etc.) ========== */
+      .sheet {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        background: var(--surface);
+        z-index: 60;
+        transform: translateY(100%);
+        transition: transform 0.22s ease;
+        box-shadow: 0 -2px 14px rgba(0, 0, 0, 0.22);
+        border-radius: 16px 16px 0 0;
+        padding: 16px 16px calc(16px + env(safe-area-inset-bottom));
+        max-height: 85dvh;
+        overflow-y: auto;
+      }
+      .sheet.open { transform: translateY(0); }
+      .sheet h3 {
+        margin: 0 0 10px;
+        font-size: 17px;
+        font-weight: 600;
+      }
+      .sheet .hint {
+        font-size: 12px;
+        color: var(--text-muted);
+        margin: 0 0 10px;
+        line-height: 1.5;
+      }
+      .sheet .email-summary {
+        background: var(--surface-muted);
+        border-radius: 8px;
+        padding: 8px 10px;
+        font-size: 12px;
+        color: var(--text-muted);
+        margin-bottom: 10px;
+        max-height: 80px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+      }
+      .sheet textarea {
+        width: 100%;
+        box-sizing: border-box;
+        min-height: 110px;
+        max-height: 40dvh;
+        padding: 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--surface);
+        color: var(--text);
+        font-size: 15px;
+        font-family: inherit;
+        line-height: 1.5;
+        resize: vertical;
+      }
+      .sheet textarea:focus { outline: 2px solid var(--primary); outline-offset: -1px; }
+      .sheet-actions {
+        display: flex;
+        gap: 8px;
+        margin-top: 12px;
+      }
+      .sheet-actions button {
+        flex: 1;
+        padding: 12px 10px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--surface);
+        color: var(--text);
+        font-size: 15px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .sheet-actions button:active { background: var(--surface-muted); }
+      .sheet-actions button.primary {
+        background: var(--primary);
+        color: #fff;
+        border-color: var(--primary);
+      }
+      .sheet-actions button.primary:active { background: var(--primary-hover); }
+      .sheet-actions button:disabled { opacity: .5; }
+
       /* ========== Status toast ========== */
       .toast {
         position: fixed;
@@ -566,8 +649,28 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-b
+          build 20261130-c
         </div>
+      </div>
+    </aside>
+
+    <!-- Importance reason sheet: slide-up from bottom. The scrim is shared
+         with the drawer (same .scrim element). -->
+    <aside class="sheet" id="imp_sheet" aria-hidden="true">
+      <h3 id="imp_sheet_title">为何重要?</h3>
+      <div class="email-summary" id="imp_sheet_summary"></div>
+      <p class="hint">
+        说明你的判断理由。系统会结合邮件内容把它整理成一条简短经验,影响以后类似邮件的判断。
+      </p>
+      <textarea
+        id="imp_sheet_reason"
+        placeholder="例:发件人是导师,且主题包含明确截止日期。"
+        rows="4"
+      ></textarea>
+      <div class="sheet-actions">
+        <button id="imp_sheet_cancel">取消</button>
+        <button id="imp_sheet_skip" title="只翻转标记,不记录经验">直接执行</button>
+        <button id="imp_sheet_submit" class="primary">确认</button>
       </div>
     </aside>
 
@@ -1005,22 +1108,105 @@
         }
       }
 
-      async function toggleImportant() {
+      // Holds the email + direction while the importance sheet is open.
+      let IMPORTANCE_PENDING = null;
+
+      function openImportanceSheet() {
         if (!State.currentEmail) return;
         const e = State.currentEmail;
-        const next = !e.important;
+        const markImportant = !e.important;
+        IMPORTANCE_PENDING = { item: e, markImportant };
+        $("imp_sheet_title").textContent = markImportant ? "为何重要?" : "为何取消重要?";
+        const summary =
+          `${e.from_email || "(无发件人)"} · ${e.subject || "(无主题)"}`;
+        $("imp_sheet_summary").textContent = summary;
+        const reasonEl = $("imp_sheet_reason");
+        reasonEl.value = "";
+        reasonEl.placeholder = markImportant
+          ? "例:发件人是导师,且主题包含明确截止日期。"
+          : "例:只是群发通知,无需我亲自处理。";
+        const submitBtn = $("imp_sheet_submit");
+        submitBtn.disabled = false;
+        submitBtn.textContent = "确认";
+        $("imp_sheet").classList.add("open");
+        $("scrim").classList.add("open");
+        $("imp_sheet").setAttribute("aria-hidden", "false");
+        // Focus with a short delay so the keyboard animates in cleanly.
+        setTimeout(() => reasonEl.focus(), 220);
+      }
+
+      function closeImportanceSheet() {
+        $("imp_sheet").classList.remove("open");
+        $("imp_sheet").setAttribute("aria-hidden", "true");
+        // Only close the scrim if the drawer isn't also using it.
+        if (!$("drawer").classList.contains("open")) {
+          $("scrim").classList.remove("open");
+        }
+        IMPORTANCE_PENDING = null;
+      }
+
+      // Sheet entry point — replaces the old direct-POST toggle. ⭐ taps
+      // now always open the sheet; the sheet's 直接执行 button is the
+      // "flip without recording" path.
+      function toggleImportant() {
+        openImportanceSheet();
+      }
+
+      async function submitImportanceSheet() {
+        if (!IMPORTANCE_PENDING) return;
+        const { item, markImportant } = IMPORTANCE_PENDING;
+        const reason = ($("imp_sheet_reason").value || "").trim();
+        if (!reason) {
+          toast("请填写理由后再确认", "error");
+          $("imp_sheet_reason").focus();
+          return;
+        }
+        const submitBtn = $("imp_sheet_submit");
+        submitBtn.disabled = true;
+        const oldLabel = submitBtn.textContent;
+        submitBtn.textContent = "提炼经验中…";
         try {
-          const updated = await apiJson(`/api/emails/${encodeURIComponent(e.id)}/update`, {
+          const res = await apiJson(
+            `/api/emails/${encodeURIComponent(item.id)}/importance-with-reason`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                email_id: item.id,
+                mark_important: markImportant,
+                reason,
+              }),
+            },
+          );
+          const updated = res.email || { ...item, important: markImportant };
+          item.important = updated.important;
+          item.handled = updated.handled;
+          syncBottombar(item);
+          toast(markImportant ? "已标为重要,经验已记录" : "已取消重要,经验已记录", "success");
+          closeImportanceSheet();
+        } catch (err) {
+          toast(err.message || "更新失败", "error");
+          submitBtn.disabled = false;
+          submitBtn.textContent = oldLabel;
+        }
+      }
+
+      async function skipImportanceSheet() {
+        if (!IMPORTANCE_PENDING) return;
+        const { item, markImportant } = IMPORTANCE_PENDING;
+        try {
+          const updated = await apiJson(`/api/emails/${encodeURIComponent(item.id)}/update`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ important: next }),
+            body: JSON.stringify({ important: markImportant }),
           });
-          e.important = updated.important;
-          e.handled = updated.handled;
-          syncBottombar(e);
-          toast(next ? "已标为重要" : "已取消重要", "success");
+          item.important = updated.important;
+          item.handled = updated.handled;
+          syncBottombar(item);
+          toast(markImportant ? "已标为重要" : "已取消重要", "success");
+          closeImportanceSheet();
         } catch (err) {
-          toast("更新失败:" + err.message, "error");
+          toast(err.message || "更新失败", "error");
         }
       }
 
@@ -1158,7 +1344,12 @@
 
       // ===== Wire up DOM =====
       $("btn_menu").onclick = openDrawer;
-      $("scrim").onclick = closeDrawer;
+      // The scrim is shared between drawer and importance sheet — close
+      // whichever is open.
+      $("scrim").onclick = () => {
+        if ($("imp_sheet").classList.contains("open")) closeImportanceSheet();
+        if ($("drawer").classList.contains("open")) closeDrawer();
+      };
       $("btn_back").onclick = goBack;
       $("btn_refresh").onclick = doRefresh;
       $("drw_receive").onclick = doReceive;
@@ -1170,13 +1361,17 @@
       $("act_toggle_read").onclick = toggleRead;
       $("act_toggle_handled").onclick = toggleHandled;
       $("act_delete").onclick = deleteCurrent;
+      $("imp_sheet_cancel").onclick = closeImportanceSheet;
+      $("imp_sheet_skip").onclick = skipImportanceSheet;
+      $("imp_sheet_submit").onclick = submitImportanceSheet;
       window.addEventListener("hashchange", router);
 
-      // Escape key on physical keyboards closes the drawer / goes back.
+      // Escape key on physical keyboards closes the open overlay.
       // Mostly for dev testing in desktop devtools.
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
-          if ($("drawer").classList.contains("open")) closeDrawer();
+          if ($("imp_sheet").classList.contains("open")) closeImportanceSheet();
+          else if ($("drawer").classList.contains("open")) closeDrawer();
           else if (State.currentEmail) goBack();
         }
       });
