@@ -1348,6 +1348,41 @@ class JsApi:
             return str(result[0]) if result else None
         return str(result)
 
+    def choose_save_path(
+        self,
+        suggested_name: str,
+        default_dir: Optional[str] = None,
+    ) -> Optional[str]:
+        """Pop a native Save-As dialog with `suggested_name` pre-filled
+        and return the user-chosen full path. Unlike choose_save_folder
+        (which picks a directory and lets the backend derive the filename
+        per-attachment), this gives the user direct control over where
+        and what the single file is written as — the usual single-file
+        download UX on every OS.
+
+        Returns the absolute path on OK, None on cancel/error."""
+        import webview  # type: ignore
+        win = self._window
+        if win is None:
+            return None
+        start_dir = default_dir or str(Path.home() / "Downloads")
+        safe_name = "".join(
+            c for c in (suggested_name or "attachment") if c not in '\\/:*?"<>|'
+        ) or "attachment"
+        try:
+            result = win.create_file_dialog(
+                webview.SAVE_DIALOG,
+                directory=start_dir,
+                save_filename=safe_name,
+            )
+        except Exception:
+            return None
+        if not result:
+            return None
+        if isinstance(result, (list, tuple)):
+            return str(result[0]) if result else None
+        return str(result)
+
     def save_text_file(
         self,
         content: str,

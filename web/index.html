@@ -7505,9 +7505,21 @@
         );
       }
 
-      async function waitForPywebviewApi(timeoutMs = 800) {
+      // Does the installed desktop app have the newer per-file Save-As
+      // dialog? Older versions only have choose_save_folder.
+      function isPywebviewSaveAsAvailable() {
+        return !!(
+          window.pywebview &&
+          window.pywebview.api &&
+          typeof window.pywebview.api.choose_save_path === "function"
+        );
+      }
+
+      async function waitForPywebviewApi(timeoutMs = 2000) {
         // pywebview injects window.pywebview.api asynchronously after the
         // page loads. Give it a brief moment before declaring "not desktop".
+        // Was 800ms — cold boots on slower machines exceeded that and
+        // dropped users to the terrible "请输入绝对路径" prompt fallback.
         if (isPywebviewAvailable()) return true;
         const start = Date.now();
         while (Date.now() - start < timeoutMs) {
@@ -7533,19 +7545,23 @@
         }
       }
 
+      // Return a folder to batch-save into. Used by the multi-select path.
+      // In pywebview: native folder dialog. In any browser, or in a
+      // pywebview that somehow failed to inject the JsApi: fall back to
+      // ~/Downloads so the user never sees a raw-path text prompt again
+      // (the backend expands ~).
       async function pickSaveFolder() {
-        // Wait briefly for the pywebview API to attach itself, then prefer
-        // the native dialog. In a regular browser there's no portable
-        // "pick a directory" affordance, so we fall back to a text prompt
-        // for the absolute path (typical self-hosted operator workflow).
         if (await waitForPywebviewApi()) {
-          return await pickSaveFolderViaPywebview();
+          const chosen = await pickSaveFolderViaPywebview();
+          if (chosen) return chosen;
+          // User cancelled → bail; don't silently redirect to Downloads.
+          return null;
         }
-        const typed = window.prompt(
-          "请输入下载文件夹的绝对路径：",
-          ""
-        );
-        return typed && typed.trim() ? typed.trim() : null;
+        // Not in pywebview (regular browser): batch save isn't really
+        // meaningful here either — but as a graceful fallback we send
+        // "~/Downloads" so the server writes there. The user can see the
+        // result folder in the completion toast and tweak next time.
+        return "~/Downloads";
       }
 
       function closeDownloadToast() {
@@ -7688,9 +7704,79 @@
       }
 
       async function downloadAttachmentToDisk(recordId, filename) {
-        // Single-file download: just delegates to the batch flow so the
-        // user gets the same folder picker + completion popup.
-        await saveAttachmentsBatch([{ record_id: recordId, filename }]);
+        // Prefer the single-file native Save-As dialog (filename pre-filled,
+        // user picks location — the classic desktop "download one file"
+        // UX). Falls back to batch-to-folder for older desktop installs
+        // or plain browsers.
+        if (await waitForPywebviewApi()) {
+          if (isPywebviewSaveAsAvailable()) {
+            let path;
+            try {
+              path = await Promise.race([
+                window.pywebview.api.choose_save_path(filename),
+                new Promise((_, rej) =>
+                  setTimeout(() => rej(new Error("timeout")), PYWEBVIEW_API_TIMEOUT_MS)
+                ),
+              ]);
+            } catch (err) {
+              setStatus(t("保存取消或超时"), "error");
+              return;
+            }
+            if (!path) return;  // user cancelled
+            try {
+              const resp = await fetch(
+                `/api/attachments/${encodeURIComponent(recordId)}/${encodeURIComponent(filename)}/save-as`,
+                {
+                  method: "POST",
+                  credentials: "same-origin",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ path: String(path) }),
+                }
+              );
+              if (!resp.ok) {
+                let detail = `HTTP ${resp.status}`;
+                try {
+                  const d = await resp.json();
+                  if (d && d.detail) detail = d.detail;
+                } catch {}
+                showDownloadToast({
+                  title: "下载失败",
+                  body: detail,
+                });
+                return;
+              }
+              const data = await resp.json();
+              showDownloadToast({
+                title: "下载完成",
+                body: `已保存：${data.saved || path}`,
+                folder: data.saved
+                  ? data.saved.replace(/[\\/][^\\/]*$/, "")
+                  : null,
+              });
+            } catch (err) {
+              showDownloadToast({
+                title: "下载失败",
+                body: (err && err.message) || String(err),
+              });
+            }
+            return;
+          }
+          // Old desktop install without choose_save_path → old folder-
+          // picker path. User just needs to pick a folder once.
+          await saveAttachmentsBatch([{ record_id: recordId, filename }]);
+          return;
+        }
+        // Not inside pywebview: it's a regular browser. Browser-native
+        // download is the right flow — WKWebView-only limitations don't
+        // apply here, so trigger a standard anchor download.
+        const a = document.createElement("a");
+        a.href =
+          `/api/attachments/${encodeURIComponent(recordId)}/${encodeURIComponent(filename)}?download=1`;
+        a.download = filename;
+        a.rel = "noopener";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
       }
 
       function performAttachmentAction(action, recordId, filename) {

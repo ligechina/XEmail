@@ -5095,6 +5095,13 @@ class AttachmentSaveBatchRequest(BaseModel):
     items: List[AttachmentSaveItem]
 
 
+class AttachmentSaveAsRequest(BaseModel):
+    """Single-file save-at-exact-path: the client ran a native Save-As
+    dialog and the user picked a full destination path (not a folder).
+    Backend copies the attachment bytes there."""
+    path: str
+
+
 class RevealPathRequest(BaseModel):
     path: str
 
@@ -5123,6 +5130,36 @@ def reveal_path(
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=f"打开目录失败：{exc}")
     return {"status": "ok"}
+
+
+@app.post("/api/attachments/{record_id}/{filename}/save-as")
+def save_attachment_as(
+    record_id: str,
+    filename: str,
+    payload: AttachmentSaveAsRequest,
+    request: Request,
+    user: User = Depends(current_user),
+) -> Dict[str, Any]:
+    """Single-file save at a path the user picked in a native Save-As
+    dialog. Sibling of /save-batch (which takes a folder and copies
+    multiple files into it); this route takes an exact destination
+    path. Local-client only — remote clients should use the standard
+    GET /api/attachments/{id}/{name}?download=1 browser flow."""
+    if not _is_local_client(request):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="仅本机客户端可使用此下载方式。",
+        )
+    src = _resolve_attachment_path(record_id, filename, user)
+    dst = Path(payload.path).expanduser()
+    # The user might point us at a directory by accident (e.g., clicked a
+    # folder and hit Save without typing a filename). Append the source
+    # name to make the result at least recoverable.
+    if dst.exists() and dst.is_dir():
+        dst = _unique_destination_path(dst, filename)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(src.read_bytes())
+    return {"saved": str(dst)}
 
 
 @app.post("/api/attachments/save-batch")
