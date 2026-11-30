@@ -842,7 +842,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-m (默认重要)
+          build 20261130-n (收取修复)
         </div>
       </div>
     </aside>
@@ -1611,39 +1611,112 @@
         toast("已刷新", "success");
       }
 
+      // Shared poll loop for the 收取邮件 task. Starts (or reattaches to)
+      // the task, polls /api/tasks/{id}, and updates the drawer button
+      // label with live phase + counters so the user can see progress
+      // without a modal. Resolves when the task reaches a terminal state.
+      //
+      // Was broken: checked `status.state` ∈ {success, failed, cancelled}
+      // but the backend TaskInfo exposes `status` ∈ {done, error, cancelled}.
+      // The poll never saw completion, ran the full 60 s cap, and always
+      // ended with "仍在进行中,稍后刷新查看" — which is the "slow on mobile"
+      // symptom the user reported.
+      async function pollReceiveTask(tid, { onDone }) {
+        const btn = $("drw_receive");
+        // Faster first tick (300 ms) matches desktop; after that, 1 s —
+        // long enough to not hammer the backend on long IMAP sweeps.
+        let delay = 300;
+        // 20 min cap (1200 s @ 1 s each). Real initial-sync runs can
+        // exceed the old 60 s cap easily.
+        const maxIters = 1200;
+        for (let i = 0; i < maxIters; i++) {
+          await new Promise((r) => setTimeout(r, delay));
+          delay = 1000;
+          let info;
+          try {
+            info = await apiJson(`/api/tasks/${encodeURIComponent(tid)}`);
+          } catch (_) {
+            // Transient fetch error — keep polling, bail only on terminal.
+            continue;
+          }
+          // Live progress in the drawer button.
+          const p = info.progress || {};
+          const phase = p.phase || "";
+          const phaseTxt =
+            phase === "connecting" ? "连接邮箱…" :
+            phase === "searching"  ? "搜索新邮件…" :
+            phase === "processing" ? (p.total ? `收取中 ${p.index || 0}/${p.total}` : "收取中…") :
+            phase === "saving"     ? "保存中…" :
+            phase === "done"       ? "已完成" : "收取中…";
+          btn.innerHTML = `<span class="spinner"></span> ${escapeHtml(phaseTxt)}`;
+
+          if (info.status === "done" || info.status === "error" || info.status === "cancelled") {
+            if (info.status === "done") {
+              const r = info.result || {};
+              const f = r.fetched ?? 0;
+              const s = r.stored ?? 0;
+              toast(`收取完成: 服务器返回 ${f} 封,新增 ${s} 封`, "success");
+              await loadEmails();
+            } else if (info.status === "cancelled") {
+              toast("收取已取消", "info");
+            } else {
+              toast("收取失败:" + (info.error || "未知错误"), "error");
+            }
+            if (typeof onDone === "function") onDone(info);
+            return info;
+          }
+        }
+        toast("收取仍在进行中,请稍后下拉刷新", "info");
+        return null;
+      }
+
       async function doReceive() {
         closeDrawer();
         const btn = $("drw_receive");
         const old = btn.textContent;
         btn.disabled = true;
-        btn.innerHTML = `<span class="spinner"></span> 收取中…`;
+        btn.innerHTML = `<span class="spinner"></span> 启动收取…`;
         try {
           // Start the background task and poll until done. Reusing the same
-          // endpoints the desktop uses so there's no behavioral drift.
+          // endpoints the desktop uses so there's no behavioral drift. If
+          // one is already running for this user, the backend hands it back
+          // (idempotent start), so we transparently reattach.
           const task = await apiJson("/api/tasks/receive/start", { method: "POST" });
           const tid = task.id || task.task_id;
           if (!tid) { toast("收取任务已启动", "success"); return; }
-          // Simple poll loop with 1s interval, cap 60 iterations (= 60s).
-          let done = false;
-          for (let i = 0; i < 60 && !done; i++) {
-            await new Promise((r) => setTimeout(r, 1000));
-            const status = await apiJson(`/api/tasks/${tid}`);
-            if (status.state === "success" || status.state === "failed" || status.state === "cancelled") {
-              done = true;
-              if (status.state === "success") {
-                toast("收取完成", "success");
-                await loadEmails();
-              } else {
-                toast(`收取 ${status.state}: ${status.error || ""}`, "error");
-              }
-            }
-          }
-          if (!done) toast("收取仍在进行中,稍后刷新查看", "info");
+          await pollReceiveTask(tid, {});
         } catch (err) {
           toast("收取失败:" + err.message, "error");
         } finally {
           btn.disabled = false;
           btn.textContent = old;
+        }
+      }
+
+      // On page load / hash change, reattach to any in-flight receive task
+      // the user left running (e.g. clicked 收取 on desktop, then switched
+      // to phone; or backgrounded the mobile tab while a fetch ran). This
+      // is a silent reattach — no toast on entry, only on completion.
+      async function reattachActiveReceiveTask() {
+        try {
+          const resp = await apiJson("/api/tasks/active");
+          const task = resp && resp.task;
+          if (!task || task.kind !== "receive") return;
+          if (task.status === "done" || task.status === "error" || task.status === "cancelled") {
+            return;  // already finished; a prior poll surfaced the result
+          }
+          const btn = $("drw_receive");
+          const old = btn.textContent;
+          btn.disabled = true;
+          try {
+            await pollReceiveTask(task.id, {});
+          } finally {
+            btn.disabled = false;
+            btn.textContent = old;
+          }
+        } catch (_) {
+          // Best-effort — don't surface errors; the next manual 收取 will
+          // show them.
         }
       }
 
@@ -2685,6 +2758,11 @@
           await loadFolders();
           await loadEmails();
           router();  // initial route
+          // Fire-and-forget: if a receive is already in flight on the server
+          // (started from desktop, or left running when the user backgrounded
+          // this tab), pick it up so the drawer button reflects its progress
+          // and the list refreshes on completion.
+          reattachActiveReceiveTask();
         } catch (err) {
           if (err && err.message !== "unauthenticated") {
             toast("加载失败:" + err.message, "error");
