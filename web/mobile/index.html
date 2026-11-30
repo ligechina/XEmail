@@ -268,6 +268,65 @@
         background: var(--primary-soft);
         color: var(--primary);
       }
+      .badge-attach {
+        font-size: 11px;
+        padding: 1px 6px;
+        border-radius: 4px;
+        background: var(--surface-muted);
+        color: var(--text-muted);
+        border: 1px solid var(--border);
+      }
+
+      /* ========== Attachments in reading view ========== */
+      .attach-section {
+        padding: 10px 16px 12px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+      }
+      .attach-section .label {
+        font-size: 12px;
+        color: var(--text-subtle);
+        margin-bottom: 6px;
+      }
+      .attach-row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 10px 12px;
+        margin-bottom: 6px;
+        background: var(--surface-muted);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        cursor: pointer;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .attach-row:active { background: var(--primary-soft); }
+      .attach-row:last-child { margin-bottom: 0; }
+      .attach-row .icon {
+        font-size: 20px;
+        flex-shrink: 0;
+      }
+      .attach-row .info {
+        flex: 1;
+        min-width: 0;
+      }
+      .attach-row .name {
+        font-size: 14px;
+        color: var(--text);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .attach-row .size {
+        font-size: 11px;
+        color: var(--text-muted);
+        margin-top: 2px;
+      }
+      .attach-row .chev {
+        color: var(--text-subtle);
+        font-size: 14px;
+        flex-shrink: 0;
+      }
 
       /* ========== Reading view ========== */
       .read-header {
@@ -783,7 +842,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-j (search)
+          build 20261130-k (附件)
         </div>
       </div>
     </aside>
@@ -902,6 +961,25 @@
       <div id="intent_sheet_list" style="max-height:60dvh;overflow-y:auto"></div>
       <div class="sheet-actions">
         <button id="intent_sheet_close">关闭</button>
+      </div>
+    </aside>
+
+    <!-- Attachment action sheet: opens when the user taps an attachment chip
+         in the reading view. Offers "打开/预览" (opens the attachment URL in
+         a new tab — browser decides inline-vs-download based on Content-Type)
+         and "分享到其他应用" (Web Share API — iOS/Android show the native
+         share sheet so the user picks the target app: 微信转发、保存到文件、
+         用 WPS 打开、邮件发出去等). Also offers plain 下载 as a last
+         resort for environments where neither works. -->
+    <aside class="sheet" id="att_sheet" aria-hidden="true">
+      <h3 id="att_sheet_title">附件</h3>
+      <div class="hint" id="att_sheet_meta"></div>
+      <div id="att_sheet_hint" class="hint" style="display:none"></div>
+      <div class="sheet-actions" style="flex-direction:column;gap:8px">
+        <button id="att_sheet_open" class="primary">📖 打开 / 预览</button>
+        <button id="att_sheet_share">📤 用其他应用打开 / 转发</button>
+        <button id="att_sheet_download">⬇ 下载到本机</button>
+        <button id="att_sheet_cancel">取消</button>
       </div>
     </aside>
 
@@ -1190,6 +1268,13 @@
             b.textContent = "📌 置顶";
             badges.appendChild(b);
           }
+          const attCount = Array.isArray(e.attachments) ? e.attachments.length : 0;
+          if (attCount > 0) {
+            const b = document.createElement("span");
+            b.className = "badge-attach";
+            b.textContent = `📎 ${attCount}`;
+            badges.appendChild(b);
+          }
           row.onclick = () => openMail(e.id);
           root.appendChild(row);
         }
@@ -1222,12 +1307,14 @@
             <div class="meta-row"><span class="label">收件</span><span class="val" id="rd_to"></span></div>
             <div class="meta-row"><span class="label">时间</span><span class="val" id="rd_time"></span></div>
           </div>
+          <div id="rd_attach_slot"></div>
           <div class="read-body" id="rd_body"><div class="list-loading"><span class="spinner"></span> 加载正文…</div></div>
         `;
         root.querySelector(".subject").textContent = email.subject || "(无主题)";
         root.querySelector("#rd_from").textContent = email.from_raw || email.from_email || "";
         root.querySelector("#rd_to").textContent = email.to_raw || email.to_email || "";
         root.querySelector("#rd_time").textContent = email.received_at || "";
+        renderAttachments(email);
 
         // Auto-mark-as-read on open (if currently unread), matches desktop UX.
         if (!email.read) {
@@ -1302,6 +1389,188 @@
             email.handled ? "恢复" : "已处理";
         } else {
           handledBtn.style.display = "none";
+        }
+      }
+
+      // ===== Attachments =====
+      // Human-readable byte size. Mirrors desktop's formatFileSize.
+      function fmtAttachSize(bytes) {
+        if (!bytes && bytes !== 0) return "";
+        if (bytes < 1024) return `${bytes} B`;
+        if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+        return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+      }
+
+      function attachIconFor(att) {
+        const name = String(att?.filename || "").toLowerCase();
+        const ct = String(att?.content_type || "").toLowerCase();
+        if (ct.startsWith("image/") || /\.(png|jpe?g|gif|webp|svg|bmp|heic)$/i.test(name)) return "🖼";
+        if (ct === "application/pdf" || name.endsWith(".pdf")) return "📕";
+        if (ct.startsWith("audio/") || /\.(mp3|wav|ogg|m4a|aac|flac)$/i.test(name)) return "🎵";
+        if (ct.startsWith("video/") || /\.(mp4|webm|mov|m4v|avi|mkv)$/i.test(name)) return "🎬";
+        if (/\.(zip|rar|7z|tar|gz)$/i.test(name)) return "🗜";
+        if (/\.(docx?|rtf)$/i.test(name)) return "📝";
+        if (/\.(xlsx?|csv|numbers)$/i.test(name)) return "📊";
+        if (/\.(pptx?|keynote|key)$/i.test(name)) return "📽";
+        if (ct.startsWith("text/") || /\.(txt|md|log|json|xml|ya?ml)$/i.test(name)) return "📄";
+        return "📎";
+      }
+
+      // Does the mobile browser likely preview this inline when opened in a
+      // new tab? Only used for the sheet's hint text — the actual action is
+      // the same regardless (the browser decides on Content-Type).
+      function mobilePreviewable(att) {
+        const ct = String(att?.content_type || "").toLowerCase();
+        const name = String(att?.filename || "").toLowerCase();
+        if (ct.startsWith("image/") || ct === "application/pdf" || ct.startsWith("text/")) return true;
+        return /\.(pdf|png|jpe?g|gif|webp|svg|txt|md|csv|json|xml)$/i.test(name);
+      }
+
+      function attachmentUrlM(recordId, filename, forceDownload = false) {
+        const base = `/api/attachments/${encodeURIComponent(recordId)}/${encodeURIComponent(filename)}`;
+        return forceDownload ? `${base}?download=1` : base;
+      }
+
+      function renderAttachments(email) {
+        const slot = $("rd_attach_slot");
+        if (!slot) return;
+        const list = Array.isArray(email.attachments) ? email.attachments : [];
+        if (list.length === 0) {
+          slot.innerHTML = "";
+          return;
+        }
+        slot.innerHTML = `
+          <section class="attach-section">
+            <div class="label">📎 附件 (${list.length})</div>
+            <div id="rd_attach_list"></div>
+          </section>
+        `;
+        const listRoot = $("rd_attach_list");
+        for (const a of list) {
+          const row = document.createElement("div");
+          row.className = "attach-row";
+          row.innerHTML = `
+            <div class="icon"></div>
+            <div class="info">
+              <div class="name"></div>
+              <div class="size"></div>
+            </div>
+            <div class="chev">›</div>
+          `;
+          row.querySelector(".icon").textContent = attachIconFor(a);
+          row.querySelector(".name").textContent = a.filename || "(未命名附件)";
+          row.querySelector(".size").textContent = fmtAttachSize(a.size);
+          row.onclick = () => openAttachmentSheet(email.id, a);
+          listRoot.appendChild(row);
+        }
+      }
+
+      // Attachment action sheet state. Set on open, cleared on close.
+      let ATT_PENDING = null;
+
+      function openAttachmentSheet(recordId, att) {
+        ATT_PENDING = { recordId, att };
+        $("att_sheet_title").textContent = att.filename || "附件";
+        const sizeTxt = fmtAttachSize(att.size);
+        const typeTxt = att.content_type || "";
+        $("att_sheet_meta").textContent = [sizeTxt, typeTxt].filter(Boolean).join(" · ");
+        // Hide the open-button hint by default; show a note when the file
+        // is likely to only download instead of preview.
+        const hint = $("att_sheet_hint");
+        if (mobilePreviewable(att)) {
+          hint.style.display = "none";
+          hint.textContent = "";
+        } else {
+          hint.style.display = "";
+          hint.textContent = "该文件浏览器通常无法直接预览,点「打开」会触发下载;点「用其他应用打开 / 转发」可调出系统分享菜单(微信、WPS、保存到文件…)。";
+        }
+        // navigator.share with files may be unsupported — gray out the share
+        // button when we can tell in advance.
+        const shareBtn = $("att_sheet_share");
+        shareBtn.disabled = false;
+        shareBtn.title = "";
+        if (typeof navigator.share !== "function") {
+          shareBtn.disabled = true;
+          shareBtn.title = "当前浏览器不支持系统分享";
+        }
+        $("att_sheet").classList.add("open");
+        $("scrim").classList.add("open");
+        $("att_sheet").setAttribute("aria-hidden", "false");
+      }
+
+      function closeAttachmentSheet() {
+        $("att_sheet").classList.remove("open");
+        $("att_sheet").setAttribute("aria-hidden", "true");
+        if (!$("drawer").classList.contains("open")) {
+          $("scrim").classList.remove("open");
+        }
+        ATT_PENDING = null;
+      }
+
+      function attachmentOpenInline() {
+        if (!ATT_PENDING) return;
+        const { recordId, att } = ATT_PENDING;
+        // Let the browser decide preview-vs-download based on Content-Type.
+        // On iOS Safari, images/PDF open inline; .docx/.xlsx download and the
+        // native "在...中打开" sheet surfaces automatically from the Files app.
+        const url = attachmentUrlM(recordId, att.filename);
+        window.open(url, "_blank", "noopener");
+        closeAttachmentSheet();
+      }
+
+      function attachmentForceDownload() {
+        if (!ATT_PENDING) return;
+        const { recordId, att } = ATT_PENDING;
+        const url = attachmentUrlM(recordId, att.filename, true);
+        // Trigger a download via anchor — same session cookie, no new tab.
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = att.filename || "attachment";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        closeAttachmentSheet();
+        toast("已开始下载", "success");
+      }
+
+      async function attachmentShare() {
+        if (!ATT_PENDING) return;
+        const { recordId, att } = ATT_PENDING;
+        if (typeof navigator.share !== "function") {
+          toast("当前浏览器不支持系统分享", "error");
+          return;
+        }
+        const btn = $("att_sheet_share");
+        const orig = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "📤 准备中…";
+        try {
+          const url = attachmentUrlM(recordId, att.filename);
+          const resp = await fetch(url, { credentials: "same-origin" });
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const blob = await resp.blob();
+          const type = att.content_type || blob.type || "application/octet-stream";
+          const file = new File([blob], att.filename || "attachment", { type });
+          // Some browsers implement navigator.share but not files. Probe
+          // with canShare first and fall back to URL-only share if needed.
+          let payload = { files: [file], title: att.filename || "附件" };
+          if (typeof navigator.canShare === "function" && !navigator.canShare(payload)) {
+            // Fallback: share the URL only — iOS/Android will show the share
+            // sheet with "复制链接 / 发送到微信 / 发送到邮件" etc. The target
+            // app needs session cookies to actually fetch the URL, so this is
+            // mostly useful as a copy-link affordance when file-share is off.
+            payload = { url: new URL(url, window.location.origin).toString(), title: att.filename || "附件" };
+          }
+          await navigator.share(payload);
+          closeAttachmentSheet();
+        } catch (err) {
+          // AbortError = user cancelled the native sheet — silent.
+          if (err && err.name !== "AbortError") {
+            toast("分享失败:" + (err.message || err), "error");
+          }
+        } finally {
+          btn.disabled = false;
+          btn.textContent = orig;
         }
       }
 
@@ -2328,6 +2597,7 @@
       // The scrim is shared between drawer and importance sheet — close
       // whichever is open.
       $("scrim").onclick = () => {
+        if ($("att_sheet").classList.contains("open")) closeAttachmentSheet();
         if ($("intent_sheet").classList.contains("open")) closeIntentSheet();
         if ($("imp_sheet").classList.contains("open")) closeImportanceSheet();
         if ($("drawer").classList.contains("open")) closeDrawer();
@@ -2374,13 +2644,18 @@
       $("rp_back").onclick = closeReply;
       $("rp_send").onclick = sendReply;
       $("rp_generate").onclick = generateReply;
+      $("att_sheet_open").onclick = attachmentOpenInline;
+      $("att_sheet_share").onclick = attachmentShare;
+      $("att_sheet_download").onclick = attachmentForceDownload;
+      $("att_sheet_cancel").onclick = closeAttachmentSheet;
       window.addEventListener("hashchange", router);
 
       // Escape key on physical keyboards closes the open overlay.
       // Mostly for dev testing in desktop devtools.
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
-          if ($("intent_sheet").classList.contains("open")) closeIntentSheet();
+          if ($("att_sheet").classList.contains("open")) closeAttachmentSheet();
+          else if ($("intent_sheet").classList.contains("open")) closeIntentSheet();
           else if ($("imp_sheet").classList.contains("open")) closeImportanceSheet();
           else if ($("view_reply").classList.contains("open")) closeReply();
           else if ($("drawer").classList.contains("open")) closeDrawer();
