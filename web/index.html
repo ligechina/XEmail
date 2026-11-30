@@ -7472,21 +7472,51 @@
       }
 
       async function openAttachmentWithSystemApp(recordId, filename) {
-        const url = `/api/attachments/${encodeURIComponent(recordId)}/${encodeURIComponent(filename)}/open`;
-        let resp;
-        try {
-          resp = await fetch(url, { method: "POST", credentials: "same-origin" });
-        } catch (err) {
-          alert(`打开附件失败：${err && err.message ? err.message : err}`);
-          return;
+        // Local pywebview: POST /open → backend spawns the system default
+        // app on the user's own machine. Remote browser: /open 403s because
+        // the "local machine" is the server. Auto-fall-back to opening the
+        // attachment URL in a new tab so the browser can preview inline
+        // (images, PDF, text, ...) or download it (anything else). This is
+        // what a browser user naturally expects from a tap on a file name.
+        const url = `/api/attachments/${encodeURIComponent(recordId)}/${encodeURIComponent(filename)}`;
+        // Only try the system-app path when pywebview is around — avoids
+        // a guaranteed 403 round-trip on every remote click.
+        if (await waitForPywebviewApi()) {
+          let resp;
+          try {
+            resp = await fetch(url + "/open", {
+              method: "POST", credentials: "same-origin",
+            });
+          } catch (err) {
+            // Network-level failure → still try the new-tab fallback
+            // before giving up.
+            openAttachmentInNewTab(recordId, filename);
+            return;
+          }
+          if (resp.ok) return;
+          if (resp.status !== 403) {
+            // Real error (not "remote client"): show it to the user.
+            let detail = `HTTP ${resp.status}`;
+            try {
+              const data = await resp.json();
+              if (data && data.detail) detail = data.detail;
+            } catch {}
+            alert(`打开附件失败：${detail}`);
+            return;
+          }
+          // 403 means local-only rule rejected us; fall through to the
+          // browser-native "open in new tab" path below.
         }
-        if (resp.ok) return;
-        let detail = `HTTP ${resp.status}`;
-        try {
-          const data = await resp.json();
-          if (data && data.detail) detail = data.detail;
-        } catch {}
-        alert(`打开附件失败：${detail}`);
+        openAttachmentInNewTab(recordId, filename);
+      }
+
+      function openAttachmentInNewTab(recordId, filename) {
+        // Browser-native preview/download: the server's GET endpoint already
+        // sets the right Content-Type so the browser picks preview-vs-download
+        // on its own. No ?download=1 here — if the browser can render it,
+        // let it; the chip's right-click menu offers explicit download.
+        const url = `/api/attachments/${encodeURIComponent(recordId)}/${encodeURIComponent(filename)}`;
+        window.open(url, "_blank", "noopener");
       }
 
       // pywebview's WKWebView silently swallows in-page `<a download>`
@@ -7564,13 +7594,12 @@
         return "~/Downloads";
       }
 
-      function closeDownloadToast() {
-        const overlay = document.querySelector(".download-toast-overlay");
-        if (overlay) overlay.remove();
-      }
-
+      // Auto-close timer handle for the download toast, so each call cancels
+      // the previous one instead of two success popups fighting.
+      let _downloadToastTimer = null;
       function showDownloadToast({ title, body, errors, folder }) {
         closeDownloadToast();
+        if (_downloadToastTimer) { clearTimeout(_downloadToastTimer); _downloadToastTimer = null; }
         const overlay = document.createElement("div");
         overlay.className = "download-toast-overlay";
         const errsHtml =
@@ -7612,6 +7641,24 @@
             document.removeEventListener("keydown", onEsc);
           }
         });
+        // Auto-dismiss on success after 6s so a stale success popup doesn't
+        // stay layered under the next download's dialogs. Failure/error
+        // popups keep the manual-close only — the user should read them.
+        const isError =
+          String(title || "").includes("失败") ||
+          (errors && errors.length > 0);
+        if (!isError) {
+          _downloadToastTimer = setTimeout(() => {
+            closeDownloadToast();
+            _downloadToastTimer = null;
+          }, 6000);
+        }
+      }
+
+      function closeDownloadToast() {
+        const overlay = document.querySelector(".download-toast-overlay");
+        if (overlay) overlay.remove();
+        if (_downloadToastTimer) { clearTimeout(_downloadToastTimer); _downloadToastTimer = null; }
       }
 
       async function revealFolder(folder) {
@@ -7628,6 +7675,9 @@
 
       async function saveAttachmentsBatch(items) {
         if (!items || items.length === 0) return;
+        // Clear any lingering success popup from a previous download so the
+        // folder picker doesn't open on top of stale "下载完成" chrome.
+        closeDownloadToast();
         const folder = await pickSaveFolder();
         if (!folder) return; // user cancelled
         let resp;
@@ -7704,6 +7754,9 @@
       }
 
       async function downloadAttachmentToDisk(recordId, filename) {
+        // Same stale-popup guard as saveAttachmentsBatch — prevents a
+        // leftover success popup from surfacing behind the new dialog.
+        closeDownloadToast();
         // Prefer the single-file native Save-As dialog (filename pre-filled,
         // user picks location — the classic desktop "download one file"
         // UX). Falls back to batch-to-folder for older desktop installs
@@ -7823,7 +7876,11 @@
 
         const openBtn = document.createElement("button");
         openBtn.type = "button";
-        openBtn.textContent = "📂 用系统默认应用打开";
+        // Label matches what actually happens: local desktop app uses the
+        // system default app; a browser opens the file in a new tab.
+        openBtn.textContent = isPywebviewAvailable()
+          ? "📂 用系统默认应用打开"
+          : "👁 在新标签页打开";
         openBtn.onclick = () => {
           closeAttachContextMenu();
           if (remember.checked) setAttachmentPref(ext, "open");
