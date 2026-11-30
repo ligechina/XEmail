@@ -552,6 +552,122 @@
       .sheet-actions button.primary:active { background: var(--primary-hover); }
       .sheet-actions button:disabled { opacity: .5; }
 
+      /* ========== Reply view (full-screen overlay) ========== */
+      .reply-view {
+        position: fixed;
+        inset: 0;
+        background: var(--bg);
+        z-index: 70;
+        display: none;
+        flex-direction: column;
+        padding-top: env(safe-area-inset-top);
+      }
+      .reply-view.open { display: flex; }
+      .reply-topbar {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 6px 10px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+        min-height: 48px;
+      }
+      .reply-topbar .title {
+        flex: 1;
+        min-width: 0;
+        font-size: 15px;
+        font-weight: 500;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .reply-send-btn {
+        padding: 6px 14px;
+        border-radius: 8px;
+        border: 0;
+        background: var(--primary);
+        color: #fff;
+        font-size: 14px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .reply-send-btn:disabled { opacity: .5; }
+      .reply-body {
+        flex: 1;
+        overflow-y: auto;
+        padding: 12px 14px calc(14px + env(safe-area-inset-bottom));
+      }
+      .reply-field {
+        margin-bottom: 12px;
+      }
+      .reply-label {
+        font-size: 12px;
+        color: var(--text-muted);
+        margin-bottom: 4px;
+      }
+      .reply-view input[type="text"],
+      .reply-view textarea {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--surface);
+        color: var(--text);
+        font-size: 15px;
+        font-family: inherit;
+        line-height: 1.5;
+      }
+      .reply-view input[type="text"]:focus,
+      .reply-view textarea:focus {
+        outline: 2px solid var(--primary);
+        outline-offset: -1px;
+      }
+      .reply-view textarea.intent { min-height: 72px; max-height: 30dvh; resize: vertical; }
+      .reply-view textarea.body { min-height: 220px; max-height: 60dvh; resize: vertical; }
+      .reply-summary-panel {
+        background: var(--primary-soft);
+        border-radius: 10px;
+        padding: 10px 12px;
+        margin-bottom: 12px;
+        font-size: 13px;
+        line-height: 1.6;
+        color: var(--text);
+      }
+      .reply-summary-panel .rsp-title {
+        font-size: 12px;
+        color: var(--primary-hover);
+        font-weight: 600;
+        margin-bottom: 4px;
+      }
+      .ai-assist-row {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        margin-top: 8px;
+      }
+      .ai-assist-row select {
+        padding: 8px 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--surface);
+        color: var(--text);
+        font-size: 14px;
+        font-family: inherit;
+      }
+      .ai-assist-row button {
+        flex: 1;
+        padding: 10px;
+        border-radius: 8px;
+        border: 1px solid var(--primary);
+        background: var(--primary-soft);
+        color: var(--primary-hover);
+        font-size: 14px;
+        font-weight: 500;
+        cursor: pointer;
+      }
+      .ai-assist-row button:disabled { opacity: .5; }
+
       /* ========== Status toast ========== */
       .toast {
         position: fixed;
@@ -610,7 +726,7 @@
 
     <!-- Bottom toolbar: only visible on the reading view. -->
     <nav class="bottombar" id="bottombar" style="display:none">
-      <button class="act disabled" id="act_reply" title="Phase 2 待开发">
+      <button class="act" id="act_reply">
         <span class="glyph">↩</span><span>回复</span>
       </button>
       <button class="act" id="act_toggle_important">
@@ -649,10 +765,58 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-d
+          build 20261130-e (reply)
         </div>
       </div>
     </aside>
+
+    <!-- Reply view: full-screen overlay opened via #/reply/:id hash route.
+         Hosts its own topbar (back / title / send) and body (recipients,
+         subject, AI assist, body) — covers the normal UI while open. -->
+    <section class="reply-view" id="view_reply" aria-hidden="true">
+      <div class="reply-topbar">
+        <button class="icon-btn" id="rp_back" aria-label="取消">←</button>
+        <div class="title" id="rp_title">回复</div>
+        <button class="reply-send-btn" id="rp_send">↑ 发送</button>
+      </div>
+      <div class="reply-body">
+        <div class="reply-field">
+          <div class="reply-label">收件人</div>
+          <input type="text" id="rp_to" placeholder="to@example.com" />
+        </div>
+        <div class="reply-field">
+          <div class="reply-label">主题</div>
+          <input type="text" id="rp_subject" placeholder="Re: ..." />
+        </div>
+
+        <!-- English-only auto pre-flight summary (loaded from /reply-summary) -->
+        <div class="reply-summary-panel" id="rp_summary_panel" style="display:none">
+          <div class="rsp-title">📨 原邮件要点</div>
+          <div id="rp_summary_body">正在读取…</div>
+        </div>
+
+        <div class="reply-field">
+          <div class="reply-label">回复意图(告诉 AI 你想表达什么,一两句话即可)</div>
+          <textarea
+            id="rp_intent"
+            class="intent"
+            placeholder="例:告诉对方我同意这个安排,时间方便;或 Decline politely, cite schedule conflict"
+          ></textarea>
+          <div class="ai-assist-row">
+            <select id="rp_lang" aria-label="回复语言">
+              <option value="zh">中文回复</option>
+              <option value="en">English reply</option>
+            </select>
+            <button id="rp_generate" type="button">✨ AI 生成回复</button>
+          </div>
+        </div>
+
+        <div class="reply-field">
+          <div class="reply-label">正文(生成后可编辑;「-------- 原邮件 --------」以下不要动)</div>
+          <textarea id="rp_body" class="body" placeholder="点上面「AI 生成回复」自动生成,或直接写在这里。"></textarea>
+        </div>
+      </div>
+    </section>
 
     <!-- AI 建议经验 sheet: opens after ⭐ is flipped. The backend LLM
          distills a candidate experience from (email + mark/unmark), we
@@ -788,6 +952,7 @@
         currentFolder: DEFAULT_FOLDER,
         emails: [],  // EmailRecord[]
         currentEmail: null,  // EmailRecord | null
+        replying: null,       // { originalId, item } while the reply overlay is open
       };
 
       // ===== Drawer open/close =====
@@ -1348,6 +1513,170 @@
         }
       }
 
+      // ===== Reply view =====
+      function subjectAlreadyReply(subject) {
+        return /^\s*(re|回复)\s*(\[\d+\])?\s*[:：]/i.test(subject || "");
+      }
+
+      function buildReplyQuote(item) {
+        const lines = ["-------- 原邮件 --------"];
+        const fromLine = (item.from_raw || item.from_email || "").trim();
+        const toLine = (item.to_raw || item.to_email || "").trim();
+        const ccLine = (item.cc_raw || item.cc_email || "").trim();
+        if (fromLine) lines.push(`发件人: ${fromLine}`);
+        if (toLine) lines.push(`收件人: ${toLine}`);
+        if (ccLine) lines.push(`抄送: ${ccLine}`);
+        if (item.received_at) lines.push(`时间: ${item.received_at}`);
+        if (item.subject) lines.push(`主题: ${item.subject}`);
+        lines.push("");
+        const body = (item.body || "").trim();
+        if (body) for (const line of body.split("\n")) lines.push("> " + line);
+        else lines.push("> (原邮件无纯文本正文)");
+        return lines.join("\n");
+      }
+
+      async function openReply(emailId) {
+        // Metadata (subject, from/to, headers, received_at) is already in
+        // the in-memory list. Body isn't — fetch it from /body so the quote
+        // includes the original text.
+        const meta = State.emails.find((e) => e.id === emailId);
+        if (!meta) {
+          toast("请先回到收件箱,再从邮件详情点回复", "error");
+          history.replaceState(null, "", "#/");
+          router();
+          return;
+        }
+        let item = { ...meta };
+        try {
+          const bodyRes = await apiJson(`/api/emails/${encodeURIComponent(emailId)}/body`);
+          item = { ...item, ...bodyRes };
+        } catch (_) { /* best-effort — body may be empty */ }
+        State.replying = { originalId: emailId, item };
+
+        // Pre-fill composer.
+        const origSubject = (item.subject || "").trim();
+        const subject = subjectAlreadyReply(origSubject) ? origSubject : `Re: ${origSubject}`;
+        $("rp_title").textContent = subject || "回复";
+        $("rp_to").value = item.from_email || "";
+        $("rp_subject").value = subject;
+        $("rp_intent").value = "";
+        $("rp_generate").disabled = false;
+        $("rp_generate").textContent = "✨ AI 生成回复";
+        $("rp_send").disabled = false;
+        $("rp_send").textContent = "↑ 发送";
+        // Default language: match original; English-ish → en, else zh.
+        const looksEnglish = /^[\x00-\x7f\s]*$/.test(
+          (item.subject || "") + "\n" + (item.body || "").slice(0, 400),
+        );
+        $("rp_lang").value = looksEnglish ? "en" : "zh";
+        // Body starts with a blank line + the quoted original.
+        $("rp_body").value = "\n\n" + buildReplyQuote(item);
+
+        // Show overlay.
+        $("view_reply").classList.add("open");
+        $("view_reply").setAttribute("aria-hidden", "false");
+
+        // Fire the English-only reply-summary call in the background.
+        // Empty summary → panel stays hidden (non-English or server opted out).
+        $("rp_summary_panel").style.display = "none";
+        $("rp_summary_body").textContent = "正在读取…";
+        try {
+          const sres = await apiJson(`/api/emails/${encodeURIComponent(emailId)}/reply-summary`);
+          if (sres && sres.is_english && sres.summary) {
+            $("rp_summary_panel").style.display = "";
+            $("rp_summary_body").textContent = sres.summary;
+          }
+        } catch (_) { /* summary is a nicety, never block reply */ }
+      }
+
+      function closeReply() {
+        // Hash change triggers the actual cleanup in router().
+        if (State.replying && State.replying.originalId) {
+          location.hash = "#/mail/" + encodeURIComponent(State.replying.originalId);
+        } else {
+          location.hash = "#/";
+        }
+      }
+
+      async function generateReply() {
+        if (!State.replying) return;
+        const intent = ($("rp_intent").value || "").trim();
+        if (!intent) {
+          toast("请先填写回复意图", "error");
+          $("rp_intent").focus();
+          return;
+        }
+        const language = $("rp_lang").value || "zh";
+        const btn = $("rp_generate");
+        const oldLabel = btn.textContent;
+        btn.disabled = true;
+        btn.textContent = "生成中…";
+        try {
+          const res = await apiJson(
+            `/api/emails/${encodeURIComponent(State.replying.originalId)}/generate-reply`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ intent, language }),
+            },
+          );
+          const newReply = (res.reply_text || "").trimEnd();
+          // Splice: keep「-------- 原邮件 --------」intact, replace above it.
+          const bodyEl = $("rp_body");
+          const body = bodyEl.value;
+          const marker = "-------- 原邮件 --------";
+          const idx = body.indexOf(marker);
+          if (idx >= 0) {
+            bodyEl.value = `${newReply}\n\n${body.slice(idx)}`;
+          } else {
+            bodyEl.value = newReply;
+          }
+          toast("已生成回复草稿,请检查后发送", "success");
+        } catch (err) {
+          toast("生成失败:" + err.message, "error");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = oldLabel;
+        }
+      }
+
+      async function sendReply() {
+        if (!State.replying) return;
+        const to = ($("rp_to").value || "").trim();
+        const subject = ($("rp_subject").value || "").trim();
+        const body = $("rp_body").value || "";
+        if (!to) { toast("收件人不能为空", "error"); return; }
+        if (!body.trim()) { toast("正文不能为空", "error"); return; }
+        if (!confirm(`发送到 ${to} ?`)) return;
+        const btn = $("rp_send");
+        btn.disabled = true;
+        const oldLabel = btn.textContent;
+        btn.textContent = "发送中…";
+        try {
+          await apiJson("/api/send", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              to,
+              subject,
+              body,
+              reply_to_inbox_id: State.replying.originalId,
+            }),
+          });
+          toast("发送成功", "success");
+          // Flip the original to 已回复 locally so the list reflects it
+          // without an immediate refetch.
+          if (State.currentEmail && State.currentEmail.id === State.replying.originalId) {
+            State.currentEmail.replied = true;
+          }
+          closeReply();
+        } catch (err) {
+          toast("发送失败:" + err.message, "error");
+          btn.disabled = false;
+          btn.textContent = oldLabel;
+        }
+      }
+
       // ===== Pull-to-refresh =====
       // Light touch: only arm when the main scroll is at the very top.
       // Pull down > 60px → release triggers refresh. Keeps native momentum
@@ -1391,6 +1720,20 @@
       // ===== URL hash routing =====
       function router() {
         const h = location.hash || "#/";
+        const replyMatch = h.match(/^#\/reply\/(.+)$/);
+        if (replyMatch) {
+          openReply(decodeURIComponent(replyMatch[1])).catch((e) =>
+            toast("打开回复失败:" + e.message, "error"),
+          );
+          return;
+        }
+        // Not on a reply route anymore — make sure the overlay is closed
+        // (handles the Back gesture from the reply view).
+        if ($("view_reply").classList.contains("open")) {
+          $("view_reply").classList.remove("open");
+          $("view_reply").setAttribute("aria-hidden", "true");
+          State.replying = null;
+        }
         const mailMatch = h.match(/^#\/mail\/(.+)$/);
         if (mailMatch) {
           renderDetail(decodeURIComponent(mailMatch[1])).catch((e) =>
@@ -1415,8 +1758,10 @@
       $("drw_receive").onclick = doReceive;
       $("drw_logout").onclick = doLogout;
       $("acct_select").onchange = (e) => switchAccount(e.target.value);
-      $("act_reply").onclick = () =>
-        toast("回复/撰写功能将在 Phase 2 推出,目前请到桌面版使用", "info");
+      $("act_reply").onclick = () => {
+        if (!State.currentEmail) return;
+        location.hash = "#/reply/" + encodeURIComponent(State.currentEmail.id);
+      };
       $("act_toggle_important").onclick = toggleImportant;
       $("act_toggle_read").onclick = toggleRead;
       $("act_toggle_handled").onclick = toggleHandled;
@@ -1424,13 +1769,17 @@
       $("imp_sheet_skip").onclick = () => confirmSuggest("skip");
       $("imp_sheet_reuse").onclick = () => confirmSuggest("reuse");
       $("imp_sheet_add").onclick = () => confirmSuggest("add");
+      $("rp_back").onclick = closeReply;
+      $("rp_send").onclick = sendReply;
+      $("rp_generate").onclick = generateReply;
       window.addEventListener("hashchange", router);
 
       // Escape key on physical keyboards closes the open overlay.
       // Mostly for dev testing in desktop devtools.
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
-          if ($("imp_sheet").classList.contains("open")) closeImportanceSheet();
+          if ($("view_reply").classList.contains("open")) closeReply();
+          else if ($("imp_sheet").classList.contains("open")) closeImportanceSheet();
           else if ($("drawer").classList.contains("open")) closeDrawer();
           else if (State.currentEmail) goBack();
         }
