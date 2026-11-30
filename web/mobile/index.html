@@ -1,0 +1,1158 @@
+<!--
+  Copyright (c) 2026 Peking University & Beijing Siliconheart Technology Co., Ltd.
+  XEmail is licensed under Mulan PSL v2.
+  See http://license.coscl.org.cn/MulanPSL2 for terms.
+
+  Phase 1 mobile UI. Self-contained single HTML like the desktop version,
+  but designed for a phone — one visible pane at a time, bottom toolbar
+  on the reading view, side-drawer for folders/accounts, pull-to-refresh
+  on the list, 100dvh so iOS Safari's URL bar doesn't eat content.
+
+  Reuses every /api/* the desktop UI already calls — no new backend
+  endpoints. Advanced features (compose, classification tuning, admin,
+  settings, multi-account deep edits) deliberately link to the desktop
+  pages (/settings, /?desktop=1) in Phase 1. Compose / reply / search
+  land in Phase 2.
+-->
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#2563eb" />
+    <title>XEmail · 手机版</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <style>
+      :root {
+        --bg: #f5f6f8;
+        --surface: #ffffff;
+        --surface-muted: #fafbfc;
+        --border: #e4e6eb;
+        --border-strong: #d4d7dd;
+        --text: #1f2328;
+        --text-muted: #6b7280;
+        --text-subtle: #9aa1ad;
+        --primary: #2563eb;
+        --primary-hover: #1d4ed8;
+        --primary-soft: #e8efff;
+        --danger: #dc2626;
+        --success: #16a34a;
+        --warning: #d97706;
+        --topbar-h: 52px;
+        --bottombar-h: 56px;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #0f1115;
+          --surface: #171a21;
+          --surface-muted: #1d2129;
+          --border: #2a2f3a;
+          --border-strong: #3a4151;
+          --text: #e5e7eb;
+          --text-muted: #9ca3af;
+          --text-subtle: #6b7280;
+          --primary: #3b82f6;
+          --primary-hover: #60a5fa;
+          --primary-soft: #1e2947;
+        }
+      }
+      * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        /* 100dvh honors iOS Safari's auto-shrinking URL bar; 100vh would
+           reserve space for the max-size URL bar and crop content when
+           it collapses. */
+        height: 100dvh;
+        overflow: hidden;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI",
+          "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+        font-size: 15px;
+        line-height: 1.45;
+        -webkit-font-smoothing: antialiased;
+      }
+      body {
+        display: flex;
+        flex-direction: column;
+      }
+      button {
+        font: inherit;
+        color: inherit;
+        cursor: pointer;
+        background: none;
+        border: 0;
+        padding: 0;
+      }
+      a { color: var(--primary); text-decoration: none; }
+
+      /* ========== Top bar ========== */
+      .topbar {
+        height: var(--topbar-h);
+        padding: 0 8px;
+        padding-top: env(safe-area-inset-top);
+        height: calc(var(--topbar-h) + env(safe-area-inset-top));
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+        flex-shrink: 0;
+        position: relative;
+        z-index: 20;
+      }
+      .topbar .icon-btn {
+        width: 40px;
+        height: 40px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 8px;
+        font-size: 20px;
+        line-height: 1;
+        color: var(--text);
+      }
+      .topbar .icon-btn:active { background: var(--surface-muted); }
+      .topbar .title {
+        flex: 1;
+        min-width: 0;
+        font-size: 17px;
+        font-weight: 600;
+        text-align: center;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        padding: 0 4px;
+      }
+      .topbar .title-sub {
+        font-size: 11px;
+        font-weight: 400;
+        color: var(--text-muted);
+        margin-top: 1px;
+      }
+
+      /* ========== Main scroll area ========== */
+      .main {
+        flex: 1;
+        min-height: 0;
+        overflow-y: auto;
+        -webkit-overflow-scrolling: touch;
+        overscroll-behavior-y: contain;
+        background: var(--bg);
+      }
+      .main.with-bottombar {
+        /* reading view has fixed bottom toolbar, keep room for it */
+        padding-bottom: calc(
+          var(--bottombar-h) + env(safe-area-inset-bottom) + 20px
+        );
+      }
+
+      /* ========== Email list ========== */
+      .list-empty {
+        padding: 40px 20px;
+        text-align: center;
+        color: var(--text-subtle);
+        font-size: 14px;
+      }
+      .list-loading {
+        padding: 20px;
+        text-align: center;
+        color: var(--text-muted);
+        font-size: 13px;
+      }
+      .ptr-indicator {
+        height: 0;
+        overflow: hidden;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        color: var(--text-muted);
+        font-size: 12px;
+        transition: height 0.15s ease;
+      }
+      .ptr-indicator.active { height: 44px; }
+      .mail-row {
+        padding: 12px 14px;
+        border-bottom: 1px solid var(--border);
+        display: flex;
+        gap: 10px;
+        align-items: flex-start;
+        background: var(--surface);
+      }
+      .mail-row:active { background: var(--surface-muted); }
+      .mail-row.unread { background: var(--primary-soft); }
+      @media (prefers-color-scheme: dark) {
+        .mail-row.unread { background: var(--primary-soft); }
+      }
+      .mail-row .dot-col {
+        width: 10px;
+        padding-top: 7px;
+        flex-shrink: 0;
+      }
+      .mail-row .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--primary);
+      }
+      .mail-row.unread .dot { background: var(--primary); }
+      .mail-row:not(.unread) .dot { background: transparent; }
+      .mail-row .body-col {
+        flex: 1;
+        min-width: 0;
+      }
+      .mail-row .top-line {
+        display: flex;
+        gap: 6px;
+        align-items: baseline;
+        margin-bottom: 2px;
+      }
+      .mail-row .from {
+        font-weight: 600;
+        font-size: 15px;
+        flex: 1;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .mail-row .time {
+        font-size: 12px;
+        color: var(--text-subtle);
+        flex-shrink: 0;
+      }
+      .mail-row .subject {
+        font-size: 14px;
+        margin: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .mail-row .snippet {
+        font-size: 13px;
+        color: var(--text-muted);
+        margin-top: 2px;
+        max-height: 2.8em;
+        overflow: hidden;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        word-break: break-word;
+      }
+      .mail-row .badges {
+        display: flex;
+        gap: 4px;
+        margin-top: 4px;
+      }
+      .badge-star {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        font-size: 11px;
+        padding: 1px 6px;
+        border-radius: 4px;
+        background: #fef3c7;
+        color: #92400e;
+      }
+      @media (prefers-color-scheme: dark) {
+        .badge-star { background: rgba(217, 119, 6, 0.2); color: #fbbf24; }
+      }
+      .badge-pin {
+        font-size: 11px;
+        padding: 1px 6px;
+        border-radius: 4px;
+        background: var(--primary-soft);
+        color: var(--primary);
+      }
+
+      /* ========== Reading view ========== */
+      .read-header {
+        padding: 14px 16px;
+        background: var(--surface);
+        border-bottom: 1px solid var(--border);
+      }
+      .read-header .subject {
+        font-size: 17px;
+        font-weight: 600;
+        margin: 0 0 10px;
+        word-break: break-word;
+      }
+      .read-header .meta-row {
+        display: flex;
+        font-size: 13px;
+        color: var(--text-muted);
+        margin-bottom: 4px;
+      }
+      .read-header .meta-row .label {
+        flex-shrink: 0;
+        color: var(--text-subtle);
+        width: 42px;
+      }
+      .read-header .meta-row .val {
+        flex: 1;
+        min-width: 0;
+        color: var(--text);
+        word-break: break-all;
+      }
+      .read-body {
+        background: var(--surface);
+      }
+      .read-body iframe {
+        width: 100%;
+        border: 0;
+        display: block;
+        background: #fff;
+      }
+      .read-body pre {
+        white-space: pre-wrap;
+        word-wrap: break-word;
+        padding: 14px 16px;
+        margin: 0;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI",
+          "PingFang SC", sans-serif;
+        font-size: 15px;
+        color: var(--text);
+        line-height: 1.55;
+      }
+
+      /* ========== Bottom toolbar (reading view) ========== */
+      .bottombar {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        padding: 0 4px;
+        padding-bottom: env(safe-area-inset-bottom);
+        height: calc(var(--bottombar-h) + env(safe-area-inset-bottom));
+        background: var(--surface);
+        border-top: 1px solid var(--border);
+        display: flex;
+        align-items: center;
+        justify-content: space-around;
+        z-index: 20;
+      }
+      .bottombar .act {
+        display: inline-flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 2px;
+        padding: 6px 10px;
+        font-size: 11px;
+        color: var(--text-muted);
+        border-radius: 10px;
+        min-width: 56px;
+      }
+      .bottombar .act:active { background: var(--surface-muted); }
+      .bottombar .act.active { color: var(--primary); }
+      .bottombar .act.danger { color: var(--danger); }
+      .bottombar .act.disabled {
+        color: var(--text-subtle);
+        pointer-events: none;
+      }
+      .bottombar .act .glyph {
+        font-size: 20px;
+        line-height: 1;
+      }
+
+      /* ========== Drawer (folders + accounts) ========== */
+      .scrim {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.45);
+        z-index: 40;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.18s ease;
+      }
+      .scrim.open { opacity: 1; pointer-events: auto; }
+      .drawer {
+        position: fixed;
+        top: 0;
+        left: 0;
+        bottom: 0;
+        width: 82vw;
+        max-width: 340px;
+        background: var(--surface);
+        z-index: 50;
+        transform: translateX(-100%);
+        transition: transform 0.22s ease;
+        box-shadow: 2px 0 14px rgba(0, 0, 0, 0.22);
+        display: flex;
+        flex-direction: column;
+        padding-top: env(safe-area-inset-top);
+        padding-bottom: env(safe-area-inset-bottom);
+      }
+      .drawer.open { transform: translateX(0); }
+      .drawer-head {
+        padding: 14px 16px 10px;
+        border-bottom: 1px solid var(--border);
+        flex-shrink: 0;
+      }
+      .drawer-head .user {
+        font-size: 13px;
+        color: var(--text-muted);
+        margin-bottom: 8px;
+      }
+      .drawer-head .user .uname {
+        color: var(--text);
+        font-weight: 500;
+      }
+      .acct-select {
+        width: 100%;
+        padding: 8px 10px;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        background: var(--surface);
+        color: var(--text);
+        font-size: 14px;
+        font-family: inherit;
+        appearance: none;
+        -webkit-appearance: none;
+        background-image: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'><path d='M1 1l4 4 4-4' stroke='%236b7280' fill='none' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/></svg>");
+        background-repeat: no-repeat;
+        background-position: right 10px center;
+        padding-right: 28px;
+      }
+      .drawer-body {
+        flex: 1;
+        overflow-y: auto;
+        padding: 6px 0;
+      }
+      .folder-row {
+        padding: 12px 18px;
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        font-size: 15px;
+      }
+      .folder-row:active { background: var(--surface-muted); }
+      .folder-row.active {
+        background: var(--primary-soft);
+        color: var(--primary);
+        font-weight: 600;
+      }
+      .folder-row .glyph {
+        font-size: 18px;
+        width: 24px;
+        text-align: center;
+        flex-shrink: 0;
+      }
+      .folder-row .count {
+        margin-left: auto;
+        font-size: 12px;
+        color: var(--text-subtle);
+        font-weight: 400;
+      }
+      .folder-row.active .count { color: var(--primary); }
+      .drawer-foot {
+        padding: 10px 16px 14px;
+        border-top: 1px solid var(--border);
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+      .drawer-action {
+        padding: 10px 12px;
+        border-radius: 8px;
+        text-align: left;
+        font-size: 14px;
+        color: var(--text);
+      }
+      .drawer-action:active { background: var(--surface-muted); }
+      .drawer-action.primary { background: var(--primary); color: #fff; }
+      .drawer-action.primary:active { background: var(--primary-hover); }
+      .drawer-action.secondary { color: var(--text-muted); }
+      .drawer-action.danger { color: var(--danger); }
+
+      /* ========== Status toast ========== */
+      .toast {
+        position: fixed;
+        left: 50%;
+        bottom: calc(80px + env(safe-area-inset-bottom));
+        transform: translateX(-50%);
+        max-width: 85vw;
+        padding: 10px 16px;
+        border-radius: 10px;
+        background: rgba(31, 35, 40, 0.92);
+        color: #fff;
+        font-size: 13px;
+        z-index: 100;
+        opacity: 0;
+        pointer-events: none;
+        transition: opacity 0.2s ease;
+      }
+      .toast.show { opacity: 1; }
+      .toast.error { background: rgba(185, 28, 28, 0.95); }
+      .toast.success { background: rgba(22, 163, 74, 0.95); }
+
+      /* ========== Loading spinner ========== */
+      .spinner {
+        display: inline-block;
+        width: 14px;
+        height: 14px;
+        border: 2px solid var(--border);
+        border-top-color: var(--primary);
+        border-radius: 50%;
+        animation: spin 0.8s linear infinite;
+      }
+      @keyframes spin { to { transform: rotate(360deg); } }
+    </style>
+  </head>
+  <body>
+    <!-- Top bar: hamburger · title · refresh -->
+    <header class="topbar">
+      <button class="icon-btn" id="btn_menu" aria-label="菜单">☰</button>
+      <div class="title">
+        <div id="title_main">XEmail</div>
+        <div class="title-sub" id="title_sub"></div>
+      </div>
+      <button class="icon-btn" id="btn_back" style="display:none" aria-label="返回">←</button>
+      <button class="icon-btn" id="btn_refresh" aria-label="刷新">↻</button>
+    </header>
+
+    <!-- Main scroll region: list view OR reading view (one at a time) -->
+    <main class="main" id="main_scroll">
+      <!-- Pull-to-refresh pill (collapsed to 0 height until active) -->
+      <div class="ptr-indicator" id="ptr_indicator">
+        <span id="ptr_text">下拉刷新</span>
+      </div>
+      <!-- Actual content injected by renderList() / renderDetail() -->
+      <div id="view_root"></div>
+    </main>
+
+    <!-- Bottom toolbar: only visible on the reading view. -->
+    <nav class="bottombar" id="bottombar" style="display:none">
+      <button class="act disabled" id="act_reply" title="Phase 2 待开发">
+        <span class="glyph">↩</span><span>回复</span>
+      </button>
+      <button class="act" id="act_toggle_important">
+        <span class="glyph">☆</span><span>重要</span>
+      </button>
+      <button class="act" id="act_toggle_read">
+        <span class="glyph">●</span><span>标记</span>
+      </button>
+      <button class="act danger" id="act_delete">
+        <span class="glyph">🗑</span><span>删除</span>
+      </button>
+    </nav>
+
+    <!-- Slide-in drawer: folders, account switcher, fetch, settings link -->
+    <div class="scrim" id="scrim"></div>
+    <aside class="drawer" id="drawer" aria-hidden="true">
+      <div class="drawer-head">
+        <div class="user">
+          当前用户:<span class="uname" id="drw_user">—</span>
+        </div>
+        <select class="acct-select" id="acct_select" title="切换邮箱账号"></select>
+      </div>
+      <div class="drawer-body" id="drw_folders">
+        <div class="list-loading">加载文件夹…</div>
+      </div>
+      <div class="drawer-foot">
+        <button class="drawer-action primary" id="drw_receive">
+          📥 收取邮件
+        </button>
+        <a class="drawer-action" href="/settings">⚙ 设置(桌面视图)</a>
+        <a class="drawer-action secondary" href="/?desktop=1">
+          切换到桌面版
+        </a>
+        <button class="drawer-action danger" id="drw_logout">退出登录</button>
+      </div>
+    </aside>
+
+    <!-- One-shot toast for status messages -->
+    <div class="toast" id="toast"></div>
+
+    <script>
+      "use strict";
+
+      // ===== Tiny utility helpers =====
+      const $ = (id) => document.getElementById(id);
+      const DEFAULT_FOLDER = "全部";
+      const SPECIAL_IMPORTANT = "__important__";  // our client-side virtual folder key
+      const SPECIAL_HANDLED = "__handled__";      // "曾经重要" filter
+
+      // Format a received_at ISO string as "HH:MM" (today) / "MM-DD" (older) /
+      // "YYYY-MM" (last year). Compact to fit the two-line row.
+      function fmtTime(iso) {
+        if (!iso) return "";
+        const d = new Date(iso);
+        if (isNaN(d.getTime())) return "";
+        const now = new Date();
+        const sameDay =
+          d.getFullYear() === now.getFullYear() &&
+          d.getMonth() === now.getMonth() &&
+          d.getDate() === now.getDate();
+        if (sameDay) {
+          return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+        }
+        const sameYear = d.getFullYear() === now.getFullYear();
+        if (sameYear) {
+          return `${d.getMonth() + 1}月${d.getDate()}日`;
+        }
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+      }
+
+      // Decode "Name <addr@host>" into just the name (or the address when
+      // no name was provided). Matches what the desktop UI does — keeps the
+      // row from showing the full angle-bracketed form.
+      function displayFrom(record) {
+        const raw = record.from_raw || record.from_email || "";
+        const m = raw.match(/^\s*"?([^"<]+?)"?\s*<[^>]+>\s*$/);
+        return (m && m[1].trim()) || raw;
+      }
+
+      // Pull a plain-text snippet from the body (first 180 chars, newlines
+      // collapsed). Used in the list rows.
+      function snippet(record) {
+        const txt = (record.body || "").replace(/\s+/g, " ").trim();
+        return txt.length > 180 ? txt.slice(0, 180) + "…" : txt;
+      }
+
+      // Toast with timed auto-hide. kind ∈ {"info", "success", "error"}.
+      let _toastTimer = null;
+      function toast(msg, kind = "info") {
+        const el = $("toast");
+        el.textContent = msg;
+        el.classList.remove("error", "success");
+        if (kind === "error") el.classList.add("error");
+        if (kind === "success") el.classList.add("success");
+        el.classList.add("show");
+        clearTimeout(_toastTimer);
+        _toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+      }
+
+      // Wrapped fetch that redirects to /login on 401 (session expired).
+      async function api(url, opts = {}) {
+        const res = await fetch(url, {
+          credentials: "same-origin",
+          ...opts,
+        });
+        if (res.status === 401) {
+          window.location.replace("/login?from=/m");
+          throw new Error("unauthenticated");
+        }
+        return res;
+      }
+
+      async function apiJson(url, opts = {}) {
+        const res = await api(url, opts);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg =
+            (data && (typeof data.detail === "string" ? data.detail : null)) ||
+            `HTTP ${res.status}`;
+          throw new Error(msg);
+        }
+        return data;
+      }
+
+      // ===== Client-side state =====
+      const State = {
+        user: null,
+        accounts: [],
+        activeAccountId: null,
+        folders: [],  // string[] — folder names from /api/folders
+        currentFolder: DEFAULT_FOLDER,
+        emails: [],  // EmailRecord[]
+        currentEmail: null,  // EmailRecord | null
+      };
+
+      // ===== Drawer open/close =====
+      function openDrawer() {
+        $("drawer").classList.add("open");
+        $("scrim").classList.add("open");
+        $("drawer").setAttribute("aria-hidden", "false");
+      }
+      function closeDrawer() {
+        $("drawer").classList.remove("open");
+        $("scrim").classList.remove("open");
+        $("drawer").setAttribute("aria-hidden", "true");
+      }
+
+      // ===== Data loaders =====
+      async function loadAuth() {
+        State.user = await apiJson("/api/auth/me");
+        $("drw_user").textContent = State.user.username +
+          (State.user.role === "admin" ? "（管理员）" : "");
+      }
+
+      async function loadAccounts() {
+        const accs = await apiJson("/api/accounts");
+        State.accounts = accs || [];
+        const sel = $("acct_select");
+        sel.innerHTML = "";
+        if (State.accounts.length === 0) {
+          const opt = document.createElement("option");
+          opt.textContent = "尚未配置邮箱(请在设置页添加)";
+          sel.appendChild(opt);
+          sel.disabled = true;
+          return;
+        }
+        sel.disabled = false;
+        for (const a of State.accounts) {
+          const opt = document.createElement("option");
+          opt.value = a.id;
+          opt.textContent = a.label || a.settings?.sender_email || a.id;
+          sel.appendChild(opt);
+        }
+        // The server tracks active account on the User object.
+        State.activeAccountId = State.user.active_account_id || State.accounts[0].id;
+        sel.value = State.activeAccountId;
+      }
+
+      async function loadFolders() {
+        try {
+          State.folders = await apiJson("/api/folders");
+        } catch (err) {
+          State.folders = [];
+          toast("加载文件夹失败:" + err.message, "error");
+        }
+        renderDrawerFolders();
+      }
+
+      async function loadEmails() {
+        $("view_root").innerHTML = `<div class="list-loading"><span class="spinner"></span> 加载中…</div>`;
+        try {
+          let url = "/api/emails";
+          if (State.currentFolder === SPECIAL_IMPORTANT) {
+            url += "?important=true";
+          } else if (State.currentFolder === SPECIAL_HANDLED) {
+            url += "?important=true";  // then filter client-side
+          } else if (State.currentFolder && State.currentFolder !== DEFAULT_FOLDER) {
+            url += `?category=${encodeURIComponent(State.currentFolder)}`;
+          }
+          let items = await apiJson(url);
+          // "曾经重要" = important AND handled
+          if (State.currentFolder === SPECIAL_HANDLED) {
+            items = items.filter((x) => x.handled);
+          } else if (State.currentFolder === SPECIAL_IMPORTANT) {
+            items = items.filter((x) => !x.handled);
+          }
+          // Hide soft-deleted
+          items = items.filter((x) => !x.deleted);
+          State.emails = items;
+          renderList();
+        } catch (err) {
+          $("view_root").innerHTML = `<div class="list-empty">加载失败:${err.message}</div>`;
+        }
+      }
+
+      // ===== Rendering =====
+      function folderLabel(key) {
+        if (key === SPECIAL_IMPORTANT) return "⭐ 重要";
+        if (key === SPECIAL_HANDLED) return "✓ 曾经重要";
+        return key;
+      }
+
+      function renderDrawerFolders() {
+        const root = $("drw_folders");
+        root.innerHTML = "";
+        // Virtual folders first (重要 / 曾经重要), then real categories.
+        const special = [
+          { key: SPECIAL_IMPORTANT, label: "⭐ 重要", glyph: "⭐" },
+          { key: SPECIAL_HANDLED, label: "✓ 曾经重要", glyph: "✓" },
+        ];
+        for (const s of special) {
+          const row = document.createElement("div");
+          row.className =
+            "folder-row" + (State.currentFolder === s.key ? " active" : "");
+          row.innerHTML = `<span class="glyph">${s.glyph}</span><span>${s.label.replace(/^.\s*/, "")}</span>`;
+          row.onclick = () => selectFolder(s.key);
+          root.appendChild(row);
+        }
+        // Separator (just via margin)
+        for (const f of State.folders) {
+          const row = document.createElement("div");
+          row.className =
+            "folder-row" + (State.currentFolder === f ? " active" : "");
+          const glyph = f === "全部" ? "✱" : (f === "垃圾邮件" ? "🗑" : (f === "未分类" ? "?" : "📁"));
+          row.innerHTML = `<span class="glyph">${glyph}</span><span></span>`;
+          row.querySelector("span:last-child").textContent = f;
+          row.onclick = () => selectFolder(f);
+          root.appendChild(row);
+        }
+      }
+
+      function renderList() {
+        $("title_main").textContent = folderLabel(State.currentFolder);
+        const activeLabel = (State.accounts.find((a) => a.id === State.activeAccountId) || {}).label || "";
+        $("title_sub").textContent = activeLabel
+          ? activeLabel
+          : (State.accounts[0]?.settings?.sender_email || "");
+        $("bottombar").style.display = "none";
+        $("btn_back").style.display = "none";
+        $("btn_refresh").style.display = "";
+        $("main_scroll").classList.remove("with-bottombar");
+
+        const root = $("view_root");
+        if (State.emails.length === 0) {
+          root.innerHTML = `<div class="list-empty">该文件夹暂无邮件</div>`;
+          return;
+        }
+        root.innerHTML = "";
+        for (const e of State.emails) {
+          const row = document.createElement("div");
+          row.className = "mail-row" + (e.read ? "" : " unread");
+          row.innerHTML = `
+            <div class="dot-col"><div class="dot"></div></div>
+            <div class="body-col">
+              <div class="top-line">
+                <div class="from"></div>
+                <div class="time"></div>
+              </div>
+              <div class="subject"></div>
+              <div class="snippet"></div>
+              <div class="badges"></div>
+            </div>
+          `;
+          row.querySelector(".from").textContent = displayFrom(e) || "(未知发件人)";
+          row.querySelector(".time").textContent = fmtTime(e.received_at);
+          row.querySelector(".subject").textContent = e.subject || "(无主题)";
+          row.querySelector(".snippet").textContent = snippet(e);
+          const badges = row.querySelector(".badges");
+          if (e.important) {
+            const b = document.createElement("span");
+            b.className = "badge-star";
+            b.textContent = "⭐ 重要";
+            badges.appendChild(b);
+          }
+          if (e.pinned) {
+            const b = document.createElement("span");
+            b.className = "badge-pin";
+            b.textContent = "📌 置顶";
+            badges.appendChild(b);
+          }
+          row.onclick = () => openMail(e.id);
+          root.appendChild(row);
+        }
+      }
+
+      async function renderDetail(id) {
+        const email = State.emails.find((e) => e.id === id);
+        if (!email) {
+          toast("未找到该邮件", "error");
+          return;
+        }
+        State.currentEmail = email;
+        $("title_main").textContent = email.subject || "(无主题)";
+        $("title_sub").textContent = displayFrom(email);
+        $("btn_back").style.display = "";
+        $("btn_refresh").style.display = "none";
+        $("bottombar").style.display = "";
+        $("main_scroll").classList.add("with-bottombar");
+        syncBottombar(email);
+
+        const root = $("view_root");
+        root.innerHTML = `
+          <div class="read-header">
+            <h2 class="subject"></h2>
+            <div class="meta-row"><span class="label">发件</span><span class="val" id="rd_from"></span></div>
+            <div class="meta-row"><span class="label">收件</span><span class="val" id="rd_to"></span></div>
+            <div class="meta-row"><span class="label">时间</span><span class="val" id="rd_time"></span></div>
+          </div>
+          <div class="read-body" id="rd_body"><div class="list-loading"><span class="spinner"></span> 加载正文…</div></div>
+        `;
+        root.querySelector(".subject").textContent = email.subject || "(无主题)";
+        root.querySelector("#rd_from").textContent = email.from_raw || email.from_email || "";
+        root.querySelector("#rd_to").textContent = email.to_raw || email.to_email || "";
+        root.querySelector("#rd_time").textContent = email.received_at || "";
+
+        // Auto-mark-as-read on open (if currently unread), matches desktop UX.
+        if (!email.read) {
+          try {
+            await apiJson(`/api/emails/${encodeURIComponent(email.id)}/update`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ read: true }),
+            });
+            email.read = true;
+            syncBottombar(email);
+          } catch (_) { /* best-effort */ }
+        }
+
+        // Lazy-load the body. For HTML we render into an iframe srcdoc so
+        // email styles can't bleed into our chrome; for plain text we
+        // show the pre block already rendered above the body slot.
+        try {
+          const body = await apiJson(`/api/emails/${encodeURIComponent(email.id)}/body`);
+          const bodyRoot = $("rd_body");
+          if (body.body_html) {
+            const frame = document.createElement("iframe");
+            frame.setAttribute("sandbox", "allow-popups allow-popups-to-escape-sandbox");
+            frame.setAttribute("referrerpolicy", "no-referrer");
+            // Inject a mobile-friendly viewport into the srcdoc so wide
+            // marketing emails zoom rather than overflow.
+            const injected = `<!doctype html><html><head>
+              <meta charset="UTF-8"/>
+              <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+              <base target="_blank">
+              <style>html,body{margin:0;padding:12px;font-family:-apple-system,sans-serif;font-size:15px;line-height:1.5;color:#111;background:#fff;word-wrap:break-word}img,table{max-width:100%!important;height:auto!important}pre{white-space:pre-wrap;word-wrap:break-word}</style>
+              </head><body>${body.body_html}</body></html>`;
+            frame.srcdoc = injected;
+            bodyRoot.innerHTML = "";
+            bodyRoot.appendChild(frame);
+            // Auto-size the iframe to its content so the OUTER scroll
+            // scrolls the whole conversation, not an inner frame.
+            frame.onload = () => {
+              try {
+                const h = frame.contentDocument.documentElement.scrollHeight;
+                frame.style.height = (h + 20) + "px";
+              } catch (_) { frame.style.height = "70dvh"; }
+            };
+          } else {
+            bodyRoot.innerHTML = `<pre></pre>`;
+            bodyRoot.querySelector("pre").textContent = body.body || "(空邮件)";
+          }
+        } catch (err) {
+          $("rd_body").innerHTML = `<div class="list-empty">正文加载失败:${err.message}</div>`;
+        }
+      }
+
+      function syncBottombar(email) {
+        const starBtn = $("act_toggle_important");
+        starBtn.classList.toggle("active", !!email.important);
+        starBtn.querySelector(".glyph").textContent = email.important ? "★" : "☆";
+
+        const readBtn = $("act_toggle_read");
+        readBtn.classList.toggle("active", !email.read);
+        readBtn.querySelector(".glyph").textContent = email.read ? "○" : "●";
+        readBtn.querySelector("span:last-child").textContent =
+          email.read ? "标未读" : "标已读";
+      }
+
+      // ===== Actions =====
+      function selectFolder(key) {
+        State.currentFolder = key;
+        closeDrawer();
+        location.hash = "#/";
+        renderDrawerFolders();
+        loadEmails();
+      }
+
+      async function openMail(id) {
+        location.hash = "#/mail/" + encodeURIComponent(id);
+      }
+
+      function goBack() {
+        State.currentEmail = null;
+        location.hash = "#/";
+      }
+
+      async function doRefresh() {
+        await Promise.all([loadFolders(), loadEmails()]);
+        toast("已刷新", "success");
+      }
+
+      async function doReceive() {
+        closeDrawer();
+        const btn = $("drw_receive");
+        const old = btn.textContent;
+        btn.disabled = true;
+        btn.innerHTML = `<span class="spinner"></span> 收取中…`;
+        try {
+          // Start the background task and poll until done. Reusing the same
+          // endpoints the desktop uses so there's no behavioral drift.
+          const task = await apiJson("/api/tasks/receive/start", { method: "POST" });
+          const tid = task.id || task.task_id;
+          if (!tid) { toast("收取任务已启动", "success"); return; }
+          // Simple poll loop with 1s interval, cap 60 iterations (= 60s).
+          let done = false;
+          for (let i = 0; i < 60 && !done; i++) {
+            await new Promise((r) => setTimeout(r, 1000));
+            const status = await apiJson(`/api/tasks/${tid}`);
+            if (status.state === "success" || status.state === "failed" || status.state === "cancelled") {
+              done = true;
+              if (status.state === "success") {
+                toast("收取完成", "success");
+                await loadEmails();
+              } else {
+                toast(`收取 ${status.state}: ${status.error || ""}`, "error");
+              }
+            }
+          }
+          if (!done) toast("收取仍在进行中,稍后刷新查看", "info");
+        } catch (err) {
+          toast("收取失败:" + err.message, "error");
+        } finally {
+          btn.disabled = false;
+          btn.textContent = old;
+        }
+      }
+
+      async function toggleImportant() {
+        if (!State.currentEmail) return;
+        const e = State.currentEmail;
+        const next = !e.important;
+        try {
+          const updated = await apiJson(`/api/emails/${encodeURIComponent(e.id)}/update`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ important: next }),
+          });
+          e.important = updated.important;
+          e.handled = updated.handled;
+          syncBottombar(e);
+          toast(next ? "已标为重要" : "已取消重要", "success");
+        } catch (err) {
+          toast("更新失败:" + err.message, "error");
+        }
+      }
+
+      async function toggleRead() {
+        if (!State.currentEmail) return;
+        const e = State.currentEmail;
+        const next = !e.read;
+        try {
+          const updated = await apiJson(`/api/emails/${encodeURIComponent(e.id)}/update`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ read: next }),
+          });
+          e.read = updated.read;
+          syncBottombar(e);
+          toast(next ? "已标为已读" : "已标为未读", "success");
+        } catch (err) {
+          toast("更新失败:" + err.message, "error");
+        }
+      }
+
+      async function deleteCurrent() {
+        if (!State.currentEmail) return;
+        if (!confirm(`删除「${State.currentEmail.subject || "该邮件"}」?\n（会移入回收站,可在桌面版恢复）`)) return;
+        const e = State.currentEmail;
+        try {
+          await apiJson(`/api/emails/${encodeURIComponent(e.id)}/update`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ deleted: true }),
+          });
+          // Remove from the in-memory list so a Back shows the updated set.
+          State.emails = State.emails.filter((x) => x.id !== e.id);
+          toast("已移到回收站", "success");
+          goBack();
+        } catch (err) {
+          toast("删除失败:" + err.message, "error");
+        }
+      }
+
+      async function doLogout() {
+        try {
+          await api("/api/auth/logout", { method: "POST" });
+        } catch (_) {}
+        window.location.replace("/login");
+      }
+
+      async function switchAccount(id) {
+        if (!id || id === State.activeAccountId) return;
+        try {
+          await apiJson(`/api/accounts/${encodeURIComponent(id)}/activate`, { method: "POST" });
+          State.activeAccountId = id;
+          State.currentFolder = DEFAULT_FOLDER;
+          await loadFolders();
+          await loadEmails();
+          closeDrawer();
+          toast("已切换账号", "success");
+        } catch (err) {
+          toast("切换失败:" + err.message, "error");
+        }
+      }
+
+      // ===== Pull-to-refresh =====
+      // Light touch: only arm when the main scroll is at the very top.
+      // Pull down > 60px → release triggers refresh. Keeps native momentum
+      // scrolling untouched for everything else.
+      (function installPtr() {
+        const main = $("main_scroll");
+        const ind = $("ptr_indicator");
+        let startY = null;
+        let armed = false;
+        let dist = 0;
+        main.addEventListener("touchstart", (e) => {
+          if (main.scrollTop > 0) { armed = false; return; }
+          startY = e.touches[0].clientY;
+          armed = true;
+          dist = 0;
+        }, { passive: true });
+        main.addEventListener("touchmove", (e) => {
+          if (!armed || startY === null) return;
+          const dy = e.touches[0].clientY - startY;
+          if (dy <= 0) { ind.classList.remove("active"); return; }
+          dist = Math.min(dy, 120);
+          ind.style.height = dist + "px";
+          ind.classList.add("active");
+          $("ptr_text").textContent = dist >= 60 ? "松开刷新" : "下拉刷新";
+        }, { passive: true });
+        main.addEventListener("touchend", async () => {
+          if (!armed) return;
+          const triggered = dist >= 60;
+          armed = false;
+          startY = null;
+          dist = 0;
+          ind.style.height = "";
+          ind.classList.remove("active");
+          if (triggered) {
+            $("ptr_text").textContent = "刷新中…";
+            await doRefresh();
+          }
+        }, { passive: true });
+      })();
+
+      // ===== URL hash routing =====
+      function router() {
+        const h = location.hash || "#/";
+        const mailMatch = h.match(/^#\/mail\/(.+)$/);
+        if (mailMatch) {
+          renderDetail(decodeURIComponent(mailMatch[1])).catch((e) =>
+            toast("渲染失败:" + e.message, "error"),
+          );
+        } else {
+          State.currentEmail = null;
+          renderList();
+        }
+      }
+
+      // ===== Wire up DOM =====
+      $("btn_menu").onclick = openDrawer;
+      $("scrim").onclick = closeDrawer;
+      $("btn_back").onclick = goBack;
+      $("btn_refresh").onclick = doRefresh;
+      $("drw_receive").onclick = doReceive;
+      $("drw_logout").onclick = doLogout;
+      $("acct_select").onchange = (e) => switchAccount(e.target.value);
+      $("act_toggle_important").onclick = toggleImportant;
+      $("act_toggle_read").onclick = toggleRead;
+      $("act_delete").onclick = deleteCurrent;
+      window.addEventListener("hashchange", router);
+
+      // Escape key on physical keyboards closes the drawer / goes back.
+      // Mostly for dev testing in desktop devtools.
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          if ($("drawer").classList.contains("open")) closeDrawer();
+          else if (State.currentEmail) goBack();
+        }
+      });
+
+      // ===== Boot =====
+      (async () => {
+        try {
+          await loadAuth();
+          await loadAccounts();
+          await loadFolders();
+          await loadEmails();
+          router();  // initial route
+        } catch (err) {
+          if (err && err.message !== "unauthenticated") {
+            toast("加载失败:" + err.message, "error");
+          }
+        }
+      })();
+    </script>
+  </body>
+</html>

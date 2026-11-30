@@ -36,7 +36,7 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.models import (
@@ -448,11 +448,79 @@ _NO_HTML_CACHE_HEADERS = {
 }
 
 
+# ---- Mobile UI routing ----
+# A trimmed-down HTML lives at web/mobile/index.html and is designed for a
+# one-handed phone, 100dvh, slide-in drawer, bottom toolbar. We serve it
+# at /m and also redirect phone User-Agents hitting / to /m automatically.
+# Query flags let the user override in either direction, and the choice is
+# remembered in a cookie so refreshes don't bounce the user around:
+#
+#   /?desktop=1   → set prefer_ui=desktop cookie, serve desktop index
+#   /?mobile=1    → set prefer_ui=mobile cookie, redirect to /m
+#   /m           → always the mobile page (useful for dev-testing on laptop)
+#
+# The cookie is HttpOnly=False (the mobile UI reads nothing from it; it
+# only matters to the backend's branching) and 1-year TTL.
+
+WEB_MOBILE_DIR = Path(__file__).resolve().parent.parent / "web" / "mobile"
+WEB_MOBILE_INDEX = WEB_MOBILE_DIR / "index.html"
+
+# Conservative mobile UA detector. iPad masquerades as Safari/Mac starting
+# iPadOS 13 — we don't try to catch it (user can hit /m directly). Common
+# feed readers and crawlers aren't matched, and that's fine: the fallback
+# is the desktop page, not an error.
+_MOBILE_UA_REGEX = re.compile(
+    r"iPhone|iPod|Android.*Mobile|Mobile.*Android|"
+    r"IEMobile|Opera\s*M(ob|in)i|BlackBerry|BB10|webOS",
+    re.IGNORECASE,
+)
+
+
+def _looks_mobile(request: Request) -> bool:
+    ua = request.headers.get("user-agent", "")
+    return bool(_MOBILE_UA_REGEX.search(ua))
+
+
+def _set_ui_pref_cookie(response: Response, pref: str) -> None:
+    # 1-year cookie so the user's choice sticks across sessions. Not
+    # HttpOnly because it carries no auth power — it's a UI toggle the
+    # mobile page itself can read if we ever want to display a hint.
+    response.set_cookie(
+        "prefer_ui",
+        pref,
+        max_age=60 * 60 * 24 * 365,
+        path="/",
+        samesite="lax",
+    )
+
+
 @app.get("/")
-def home() -> FileResponse:
+def home(request: Request) -> Response:
     if not WEB_INDEX.exists():
         raise HTTPException(status_code=404, detail="Web page not found.")
+    # Query overrides persist to a cookie and then redirect so the clean
+    # URL (without ?desktop=1) sticks around in history.
+    if request.query_params.get("desktop") == "1":
+        resp = RedirectResponse(url="/", status_code=303)
+        _set_ui_pref_cookie(resp, "desktop")
+        return resp
+    if request.query_params.get("mobile") == "1":
+        resp = RedirectResponse(url="/m", status_code=303)
+        _set_ui_pref_cookie(resp, "mobile")
+        return resp
+    pref = request.cookies.get("prefer_ui", "")
+    if pref == "desktop":
+        return FileResponse(WEB_INDEX, headers=_NO_HTML_CACHE_HEADERS)
+    if pref == "mobile" or _looks_mobile(request):
+        return RedirectResponse(url="/m", status_code=307)
     return FileResponse(WEB_INDEX, headers=_NO_HTML_CACHE_HEADERS)
+
+
+@app.get("/m")
+def mobile_home() -> FileResponse:
+    if not WEB_MOBILE_INDEX.exists():
+        raise HTTPException(status_code=404, detail="Mobile page not found.")
+    return FileResponse(WEB_MOBILE_INDEX, headers=_NO_HTML_CACHE_HEADERS)
 
 
 @app.get("/settings")
