@@ -1869,6 +1869,9 @@
       .mail-item .indicators .replied {
         color: var(--success);
       }
+      .mail-item .indicators .attach {
+        color: var(--text-muted, #6b7280);
+      }
       /* "重要" badge — visually loud so flagged mail is obvious in any list. */
       .important-badge {
         display: inline-block;
@@ -10465,37 +10468,64 @@
         // Trash holds soft-deleted inbox AND sent records. For trashed sent
         // records use the sent row shape ("致 X" + 发送时间) plus a small
         // origin tag, otherwise the row would show empty 发件人 / 时间.
+        // Shared across every row kind: show a 📎 glyph when the record
+        // has attachments, so the list is scannable without opening. Merged
+        // inbox rows aggregate — any inner item with attachments counts.
+        const attachCount = (() => {
+          if (isMergedInbox && Array.isArray(item.__threadItems)) {
+            return item.__threadItems.reduce(
+              (sum, x) => sum + (Array.isArray(x.attachments) ? x.attachments.length : 0),
+              0,
+            );
+          }
+          return Array.isArray(item.attachments) ? item.attachments.length : 0;
+        })();
+        const attachIndicator = attachCount > 0
+          ? `<span class="attach" title="附件 ${attachCount} 个">📎${attachCount > 1 ? attachCount : ""}</span>`
+          : "";
+
         if (kind === "trash" && item.__record_type === "sent") {
+          const trashAttachInd = attachIndicator
+            ? `<span class="indicators">${attachIndicator}</span>`
+            : "";
           return `
             <div class="mail-item ${active}" data-id="${escapeHtml(item.id)}"${threadAttr}>
               <div class="row1">
                 <div class="who">致 ${escapeHtml(item.to_email || "(未填)")}</div>
                 <div class="time">${escapeHtml(formatTime(item.sent_at))}</div>
               </div>
-              <div class="subject">${escapeHtml(item.subject || "(无主题)")}</div>
+              <div class="subject">${trashAttachInd}${escapeHtml(item.subject || "(无主题)")}</div>
               <div class="snippet">${escapeHtml(snippetOf(item.body))}</div>
               <div><span class="tag">已发送</span></div>
             </div>`;
         }
         if (kind === "sent") {
+          const sentAttachInd = attachIndicator
+            ? `<span class="indicators">${attachIndicator}</span>`
+            : "";
           return `
             <div class="mail-item ${active}" data-id="${escapeHtml(item.id)}"${threadAttr}>
               <div class="row1">
                 <div class="who">致 ${escapeHtml(item.to_email)}</div>
                 <div class="time">${escapeHtml(formatTime(item.sent_at))}</div>
               </div>
-              <div class="subject">${escapeHtml(item.subject || "(无主题)")}</div>
+              <div class="subject">${sentAttachInd}${escapeHtml(item.subject || "(无主题)")}</div>
               <div class="snippet">${escapeHtml(snippetOf(item.body))}</div>
             </div>`;
         }
         if (kind === "draft") {
+          // Draft attachments come in as `attachments` just like sent/inbox,
+          // so reuse the same shared count (attachIndicator already handles it).
+          const draftAttachInd = attachIndicator
+            ? `<span class="indicators">${attachIndicator}</span>`
+            : "";
           return `
             <div class="mail-item ${active}" data-id="${escapeHtml(item.id)}"${threadAttr}>
               <div class="row1">
                 <div class="who">致 ${escapeHtml(item.to || "(未填收件人)")}</div>
                 <div class="time">${escapeHtml(formatTime(item.updated_at))}</div>
               </div>
-              <div class="subject">${escapeHtml(item.subject || "(无主题)")}</div>
+              <div class="subject">${draftAttachInd}${escapeHtml(item.subject || "(无主题)")}</div>
               <div class="snippet">${escapeHtml(snippetOf(item.body))}</div>
               <div class="tag draft">草稿</div>
             </div>`;
@@ -10504,6 +10534,8 @@
         const indicators = [];
         if (item.pinned)
           indicators.push('<span class="pin" title="置顶">📌</span>');
+        if (attachIndicator)
+          indicators.push(attachIndicator);
         const indicatorHtml = indicators.length
           ? `<span class="indicators">${indicators.join("")}</span>`
           : "";
