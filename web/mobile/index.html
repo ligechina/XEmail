@@ -842,7 +842,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-l (全部)
+          build 20261130-m (默认重要)
         </div>
       </div>
     </aside>
@@ -1076,7 +1076,10 @@
         accounts: [],
         activeAccountId: null,
         folders: [],  // string[] — folder names from /api/folders
-        currentFolder: DEFAULT_FOLDER,
+        // Default landing view is ⭐ 重要 — the mobile user's most common
+        // first intent after opening the app is "did anything important come
+        // in". 全部 is one tap away from the drawer.
+        currentFolder: SPECIAL_IMPORTANT,
         emails: [],  // EmailRecord[]
         currentEmail: null,  // EmailRecord | null
         // {mode: "reply"|"new", originalId, item, draftId, initial} while the
@@ -1934,7 +1937,9 @@
         try {
           await apiJson(`/api/accounts/${encodeURIComponent(id)}/activate`, { method: "POST" });
           State.activeAccountId = id;
-          State.currentFolder = DEFAULT_FOLDER;
+          // Match the login landing view — jump straight to ⭐ 重要 on the
+          // newly-active account.
+          State.currentFolder = SPECIAL_IMPORTANT;
           State.search = "";
           await loadFolders();
           await loadEmails();
