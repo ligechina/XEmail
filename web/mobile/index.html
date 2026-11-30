@@ -842,7 +842,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-k (附件)
+          build 20261130-l (全部)
         </div>
       </div>
     </aside>
@@ -1181,31 +1181,39 @@
       function folderLabel(key) {
         if (key === SPECIAL_IMPORTANT) return "⭐ 重要";
         if (key === SPECIAL_HANDLED) return "✓ 曾经重要";
+        if (key === DEFAULT_FOLDER) return "✦ 全部";
         return key;
       }
 
       function renderDrawerFolders() {
         const root = $("drw_folders");
         root.innerHTML = "";
-        // Virtual folders first (重要 / 曾经重要), then real categories.
+        // Virtual folders first (重要 / 曾经重要 / 全部), then real categories.
+        // Order mirrors desktop: 收件 → 重要 → 曾经重要 → 全部 → 用户分类.
+        // "全部" is purely virtual — /api/folders never returns it; it means
+        // "no category filter" (the loadEmails default branch).
         const special = [
-          { key: SPECIAL_IMPORTANT, label: "⭐ 重要", glyph: "⭐" },
-          { key: SPECIAL_HANDLED, label: "✓ 曾经重要", glyph: "✓" },
+          { key: SPECIAL_IMPORTANT, label: "重要", glyph: "⭐" },
+          { key: SPECIAL_HANDLED, label: "曾经重要", glyph: "✓" },
+          { key: DEFAULT_FOLDER, label: "全部", glyph: "✦" },
         ];
         for (const s of special) {
           const row = document.createElement("div");
           row.className =
             "folder-row" + (State.currentFolder === s.key ? " active" : "");
-          row.innerHTML = `<span class="glyph">${s.glyph}</span><span>${s.label.replace(/^.\s*/, "")}</span>`;
+          row.innerHTML = `<span class="glyph">${s.glyph}</span><span></span>`;
+          row.querySelector("span:last-child").textContent = s.label;
           row.onclick = () => selectFolder(s.key);
           root.appendChild(row);
         }
-        // Separator (just via margin)
+        // Real categories from /api/folders. Skip "全部" defensively — if
+        // a future backend adds it to the list, don't double-render it.
         for (const f of State.folders) {
+          if (f === DEFAULT_FOLDER) continue;
           const row = document.createElement("div");
           row.className =
             "folder-row" + (State.currentFolder === f ? " active" : "");
-          const glyph = f === "全部" ? "✱" : (f === "垃圾邮件" ? "🗑" : (f === "未分类" ? "?" : "📁"));
+          const glyph = f === "垃圾邮件" ? "🗑" : (f === "未分类" ? "?" : "📁");
           row.innerHTML = `<span class="glyph">${glyph}</span><span></span>`;
           row.querySelector("span:last-child").textContent = f;
           row.onclick = () => selectFolder(f);
