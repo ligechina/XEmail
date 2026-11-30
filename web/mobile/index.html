@@ -565,6 +565,9 @@
           切换到桌面版
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
+        <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
+          build 20261130-b
+        </div>
       </div>
     </aside>
 
@@ -1161,6 +1164,8 @@
       $("drw_receive").onclick = doReceive;
       $("drw_logout").onclick = doLogout;
       $("acct_select").onchange = (e) => switchAccount(e.target.value);
+      $("act_reply").onclick = () =>
+        toast("回复/撰写功能将在 Phase 2 推出,目前请到桌面版使用", "info");
       $("act_toggle_important").onclick = toggleImportant;
       $("act_toggle_read").onclick = toggleRead;
       $("act_toggle_handled").onclick = toggleHandled;
