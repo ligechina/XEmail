@@ -248,18 +248,32 @@
         gap: 4px;
         margin-top: 4px;
       }
+      /* ⭐·待处理 — loud red solid, matches desktop .important-badge. */
       .badge-star {
         display: inline-flex;
         align-items: center;
         gap: 2px;
         font-size: 11px;
+        font-weight: 700;
+        letter-spacing: 0.5px;
         padding: 1px 6px;
         border-radius: 4px;
-        background: #fef3c7;
-        color: #92400e;
+        background: #dc2626;
+        color: #fff;
       }
-      @media (prefers-color-scheme: dark) {
-        .badge-star { background: rgba(217, 119, 6, 0.2); color: #fbbf24; }
+      /* ⭐·已处理 — muted red outline, matches desktop .important-badge.handled. */
+      .badge-star-handled {
+        display: inline-flex;
+        align-items: center;
+        gap: 2px;
+        font-size: 11px;
+        font-weight: 600;
+        padding: 1px 6px;
+        border-radius: 4px;
+        background: transparent;
+        color: #dc2626;
+        border: 1px solid rgba(220, 38, 38, 0.45);
+        opacity: 0.75;
       }
       .badge-pin {
         font-size: 11px;
@@ -866,7 +880,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-o (目录计数)
+          build 20261130-p (已处理样式)
         </div>
       </div>
     </aside>
@@ -1360,9 +1374,19 @@
           row.querySelector(".snippet").textContent = snippet(e);
           const badges = row.querySelector(".badges");
           if (e.important) {
+            // Two visual variants, same split as desktop:
+            //   ⭐·待处理 → solid red (badge-star)
+            //   ⭐·已处理 → outline red (badge-star-handled)
             const b = document.createElement("span");
-            b.className = "badge-star";
-            b.textContent = "⭐ 重要";
+            if (e.handled) {
+              b.className = "badge-star-handled";
+              b.textContent = "⭐ 曾经重要";
+              b.title = "重要 · 已处理";
+            } else {
+              b.className = "badge-star";
+              b.textContent = "⭐ 重要";
+              b.title = "重要 · 待处理";
+            }
             badges.appendChild(b);
           }
           if (e.pinned) {
