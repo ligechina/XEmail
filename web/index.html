@@ -7722,9 +7722,15 @@
       }
 
       async function fallbackBrowserDownloads(items) {
-        // Browser fallback when the backend won't write to disk (remote
-        // client). Issue per-file blob downloads using the browser's
-        // native save mechanism.
+        // Remote-client fallback: let the browser's own download machinery
+        // handle each file. Deliberately AVOIDS showDownloadToast — that
+        // modal would be layered under the per-file Save-As dialog the
+        // browser pops when "ask where to save" is enabled, producing a
+        // confusing "success shown first, then a cancelable dialog on top"
+        // sequence. The browser's own download bar / Downloads panel is
+        // the right surface here.
+        closeDownloadToast();
+        setStatus(`正在下载 ${items.length} 个附件…`, "info");
         let saved = 0;
         const errors = [];
         for (const it of items) {
@@ -7744,13 +7750,20 @@
             saved++;
           } catch (err) {
             errors.push({ filename: it.filename, error: String(err.message || err) });
+            console.error("attachment download failed:", it.filename, err);
           }
         }
-        showDownloadToast({
-          title: errors.length === 0 ? "下载完成" : `下载完成（${errors.length} 个失败）`,
-          body: `浏览器已发起 ${saved} 个文件的下载。`,
-          errors,
-        });
+        if (errors.length === 0) {
+          setStatus(
+            `已向浏览器发起 ${saved} 个附件的下载,请在浏览器下载栏查看进度`,
+            "success",
+          );
+        } else {
+          setStatus(
+            `下载完成,${saved} 成功 / ${errors.length} 失败(详情见控制台)`,
+            "error",
+          );
+        }
       }
 
       async function downloadAttachmentToDisk(recordId, filename) {
