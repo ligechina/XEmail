@@ -683,8 +683,9 @@
       }
 
       async function loadAccounts() {
-        const accs = await apiJson("/api/accounts");
-        State.accounts = accs || [];
+        // /api/accounts returns {active_account_id, accounts: [...]}, not a bare list.
+        const data = await apiJson("/api/accounts");
+        State.accounts = Array.isArray(data?.accounts) ? data.accounts : [];
         const sel = $("acct_select");
         sel.innerHTML = "";
         if (State.accounts.length === 0) {
@@ -701,8 +702,8 @@
           opt.textContent = a.label || a.settings?.sender_email || a.id;
           sel.appendChild(opt);
         }
-        // The server tracks active account on the User object.
-        State.activeAccountId = State.user.active_account_id || State.accounts[0].id;
+        State.activeAccountId =
+          data?.active_account_id || State.accounts[0].id;
         sel.value = State.activeAccountId;
       }
 
