@@ -536,6 +536,9 @@
       <button class="act" id="act_toggle_read">
         <span class="glyph">●</span><span>标记</span>
       </button>
+      <button class="act" id="act_toggle_handled" style="display:none">
+        <span class="glyph">✓</span><span>已处理</span>
+      </button>
       <button class="act danger" id="act_delete">
         <span class="glyph">🗑</span><span>删除</span>
       </button>
@@ -925,6 +928,19 @@
         readBtn.querySelector(".glyph").textContent = email.read ? "○" : "●";
         readBtn.querySelector("span:last-child").textContent =
           email.read ? "标未读" : "标已读";
+
+        // 「已处理」only applies to important emails — mirrors desktop,
+        // where 已处理 toggles an important row into the 曾经重要 bucket.
+        const handledBtn = $("act_toggle_handled");
+        if (email.important) {
+          handledBtn.style.display = "";
+          handledBtn.classList.toggle("active", !!email.handled);
+          handledBtn.querySelector(".glyph").textContent = email.handled ? "↺" : "✓";
+          handledBtn.querySelector("span:last-child").textContent =
+            email.handled ? "恢复" : "已处理";
+        } else {
+          handledBtn.style.display = "none";
+        }
       }
 
       // ===== Actions =====
@@ -1018,6 +1034,25 @@
           e.read = updated.read;
           syncBottombar(e);
           toast(next ? "已标为已读" : "已标为未读", "success");
+        } catch (err) {
+          toast("更新失败:" + err.message, "error");
+        }
+      }
+
+      async function toggleHandled() {
+        if (!State.currentEmail) return;
+        const e = State.currentEmail;
+        const next = !e.handled;
+        try {
+          const updated = await apiJson(`/api/emails/${encodeURIComponent(e.id)}/update`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ handled: next }),
+          });
+          e.handled = updated.handled;
+          e.important = updated.important;
+          syncBottombar(e);
+          toast(next ? "已标为已处理" : "已恢复为重要", "success");
         } catch (err) {
           toast("更新失败:" + err.message, "error");
         }
@@ -1128,6 +1163,7 @@
       $("acct_select").onchange = (e) => switchAccount(e.target.value);
       $("act_toggle_important").onclick = toggleImportant;
       $("act_toggle_read").onclick = toggleRead;
+      $("act_toggle_handled").onclick = toggleHandled;
       $("act_delete").onclick = deleteCurrent;
       window.addEventListener("hashchange", router);
 
