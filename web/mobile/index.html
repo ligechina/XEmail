@@ -771,7 +771,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-h (cc+replyall)
+          build 20261130-i (intent-history)
         </div>
       </div>
     </aside>
@@ -815,7 +815,13 @@
         </div>
 
         <div class="reply-field">
-          <div class="reply-label" id="rp_intent_label">回复意图(告诉 AI 你想表达什么,一两句话即可)</div>
+          <div class="reply-label">
+            <span id="rp_intent_label">回复意图(告诉 AI 你想表达什么,一两句话即可)</span>
+            <button type="button" id="rp_history_btn"
+              style="margin-left:8px;border:0;background:transparent;color:var(--primary);font-size:12px;padding:2px 6px;cursor:pointer">
+              📜 历史
+            </button>
+          </div>
           <textarea
             id="rp_intent"
             class="intent"
@@ -872,6 +878,18 @@
         <button id="imp_sheet_skip">跳过</button>
         <button id="imp_sheet_reuse" style="display:none">复用现有</button>
         <button id="imp_sheet_add" class="primary">＋ 新增经验</button>
+      </div>
+    </aside>
+
+    <!-- Intent history sheet: slide up, lists past auto-reply intents saved
+         in localStorage. Shares the same storage key as desktop so history
+         crosses between the two UIs. -->
+    <aside class="sheet" id="intent_sheet" aria-hidden="true">
+      <h3>📜 历史意图</h3>
+      <p class="hint">点一条自动填入意图框。最多保留最近 10 条。</p>
+      <div id="intent_sheet_list" style="max-height:60dvh;overflow-y:auto"></div>
+      <div class="sheet-actions">
+        <button id="intent_sheet_close">关闭</button>
       </div>
     </aside>
 
@@ -1613,6 +1631,99 @@
         );
       }
 
+      // ===== Intent history (shared with desktop via same localStorage key) =====
+      const AR_HISTORY_KEY = "xemail.autoReplyIntentHistory.v1";
+      const AR_HISTORY_MAX = 10;
+
+      function loadIntentHistory() {
+        try {
+          const raw = localStorage.getItem(AR_HISTORY_KEY);
+          if (!raw) return [];
+          const arr = JSON.parse(raw);
+          return Array.isArray(arr)
+            ? arr.filter((x) => x && typeof x.text === "string")
+            : [];
+        } catch (_) { return []; }
+      }
+
+      function pushIntentHistory(text) {
+        const t = (text || "").trim();
+        if (!t) return;
+        const arr = loadIntentHistory();
+        const filtered = arr.filter((x) => (x.text || "") !== t);
+        filtered.unshift({ text: t, savedAt: new Date().toISOString() });
+        while (filtered.length > AR_HISTORY_MAX) filtered.pop();
+        try { localStorage.setItem(AR_HISTORY_KEY, JSON.stringify(filtered)); }
+        catch (_) {}
+      }
+
+      function _formatHistoryTime(iso) {
+        if (!iso) return "";
+        const d = new Date(iso);
+        if (isNaN(d.getTime())) return "";
+        const today = new Date();
+        const sameDay =
+          d.getFullYear() === today.getFullYear() &&
+          d.getMonth() === today.getMonth() &&
+          d.getDate() === today.getDate();
+        const pad = (n) => String(n).padStart(2, "0");
+        const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        return sameDay ? `今天 ${hm}` : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${hm}`;
+      }
+
+      function openIntentSheet() {
+        // Don't let the importance sheet be open at the same time.
+        if ($("imp_sheet").classList.contains("open")) closeImportanceSheet();
+        const items = loadIntentHistory();
+        const list = $("intent_sheet_list");
+        if (items.length === 0) {
+          list.innerHTML = `<div class="list-empty" style="padding:20px 0">还没有历史意图。<br>每次成功生成后,意图会自动保存到这里(与桌面版共享)。</div>`;
+        } else {
+          list.innerHTML = "";
+          items.forEach((it, idx) => {
+            const row = document.createElement("div");
+            row.style.cssText =
+              "padding:10px 12px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;cursor:pointer;background:var(--surface)";
+            row.innerHTML = `
+              <div style="font-size:14px;color:var(--text);line-height:1.5;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical"></div>
+              <div style="font-size:11px;color:var(--text-muted);margin-top:4px"></div>
+            `;
+            row.querySelector("div:first-child").textContent = it.text;
+            row.querySelector("div:last-child").textContent = _formatHistoryTime(it.savedAt);
+            row.addEventListener("click", () => pickIntentItem(idx));
+            list.appendChild(row);
+          });
+        }
+        $("intent_sheet").classList.add("open");
+        $("scrim").classList.add("open");
+        $("intent_sheet").setAttribute("aria-hidden", "false");
+      }
+
+      function closeIntentSheet() {
+        $("intent_sheet").classList.remove("open");
+        $("intent_sheet").setAttribute("aria-hidden", "true");
+        if (
+          !$("drawer").classList.contains("open") &&
+          !$("imp_sheet").classList.contains("open")
+        ) {
+          $("scrim").classList.remove("open");
+        }
+      }
+
+      function pickIntentItem(idx) {
+        const items = loadIntentHistory();
+        const it = items[idx];
+        if (!it) return;
+        $("rp_intent").value = it.text;
+        closeIntentSheet();
+        // Give the textarea focus so the keyboard appears for edits.
+        setTimeout(() => {
+          $("rp_intent").focus();
+          try { $("rp_intent").setSelectionRange(it.text.length, it.text.length); }
+          catch (_) {}
+        }, 220);
+      }
+
       // Parse a comma-separated address header into [{display, email}].
       // Display is the raw piece ("Name <addr>" or "addr"); email is the
       // lowercased address portion used for dedup.
@@ -1953,6 +2064,12 @@
           } else {
             bodyEl.value = newText;
           }
+          // Persist the intent only AFTER a successful generation — same
+          // policy as desktop (`pushAutoReplyHistory` is called in the
+          // success branch), so failed/empty intents don't pollute the
+          // list. localStorage key matches desktop so the two UIs share
+          // one pool.
+          pushIntentHistory(intent);
           toast("已生成草稿,请检查后发送", "success");
         } catch (err) {
           toast("生成失败:" + err.message, "error");
@@ -2106,6 +2223,7 @@
       // The scrim is shared between drawer and importance sheet — close
       // whichever is open.
       $("scrim").onclick = () => {
+        if ($("intent_sheet").classList.contains("open")) closeIntentSheet();
         if ($("imp_sheet").classList.contains("open")) closeImportanceSheet();
         if ($("drawer").classList.contains("open")) closeDrawer();
       };
@@ -2129,6 +2247,8 @@
       $("rp_subject").addEventListener("input", scheduleDraftSave);
       $("rp_body").addEventListener("input", scheduleDraftSave);
       $("rp_reply_all_btn").onclick = fillReplyAll;
+      $("rp_history_btn").onclick = openIntentSheet;
+      $("intent_sheet_close").onclick = closeIntentSheet;
       $("drw_logout").onclick = doLogout;
       $("acct_select").onchange = (e) => switchAccount(e.target.value);
       $("act_reply").onclick = () => {
@@ -2151,8 +2271,9 @@
       // Mostly for dev testing in desktop devtools.
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
-          if ($("view_reply").classList.contains("open")) closeReply();
+          if ($("intent_sheet").classList.contains("open")) closeIntentSheet();
           else if ($("imp_sheet").classList.contains("open")) closeImportanceSheet();
+          else if ($("view_reply").classList.contains("open")) closeReply();
           else if ($("drawer").classList.contains("open")) closeDrawer();
           else if (State.currentEmail) goBack();
         }
