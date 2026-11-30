@@ -759,13 +759,16 @@
         <button class="drawer-action primary" id="drw_receive">
           📥 收取邮件
         </button>
+        <button class="drawer-action" id="drw_compose">
+          ✍️ 写新邮件
+        </button>
         <a class="drawer-action" href="/settings">⚙ 设置(桌面视图)</a>
         <a class="drawer-action secondary" href="/?desktop=1">
           切换到桌面版
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-e (reply)
+          build 20261130-f (compose)
         </div>
       </div>
     </aside>
@@ -796,7 +799,7 @@
         </div>
 
         <div class="reply-field">
-          <div class="reply-label">回复意图(告诉 AI 你想表达什么,一两句话即可)</div>
+          <div class="reply-label" id="rp_intent_label">回复意图(告诉 AI 你想表达什么,一两句话即可)</div>
           <textarea
             id="rp_intent"
             class="intent"
@@ -952,7 +955,11 @@
         currentFolder: DEFAULT_FOLDER,
         emails: [],  // EmailRecord[]
         currentEmail: null,  // EmailRecord | null
-        replying: null,       // { originalId, item } while the reply overlay is open
+        // {mode: "reply"|"new", originalId, item} while the composer overlay is open.
+        // `replying` is a legacy alias for `compose` kept for the earlier code
+        // path that only knew about reply — both point at the same object.
+        compose: null,
+        replying: null,
       };
 
       // ===== Drawer open/close =====
@@ -1535,6 +1542,16 @@
         return lines.join("\n");
       }
 
+      // Shared reset of the composer form between reply and new-mail modes.
+      function resetComposer() {
+        $("rp_intent").value = "";
+        $("rp_generate").disabled = false;
+        $("rp_send").disabled = false;
+        $("rp_send").textContent = "↑ 发送";
+        $("rp_summary_panel").style.display = "none";
+        $("rp_summary_body").textContent = "正在读取…";
+      }
+
       async function openReply(emailId) {
         // Metadata (subject, from/to, headers, received_at) is already in
         // the in-memory list. Body isn't — fetch it from /body so the quote
@@ -1551,35 +1568,28 @@
           const bodyRes = await apiJson(`/api/emails/${encodeURIComponent(emailId)}/body`);
           item = { ...item, ...bodyRes };
         } catch (_) { /* best-effort — body may be empty */ }
-        State.replying = { originalId: emailId, item };
+        State.compose = { mode: "reply", originalId: emailId, item };
+        State.replying = State.compose;  // legacy alias; one more pass could drop it
 
-        // Pre-fill composer.
+        resetComposer();
         const origSubject = (item.subject || "").trim();
         const subject = subjectAlreadyReply(origSubject) ? origSubject : `Re: ${origSubject}`;
         $("rp_title").textContent = subject || "回复";
+        $("rp_intent_label").textContent =
+          "回复意图(告诉 AI 你想表达什么,一两句话即可)";
         $("rp_to").value = item.from_email || "";
         $("rp_subject").value = subject;
-        $("rp_intent").value = "";
-        $("rp_generate").disabled = false;
         $("rp_generate").textContent = "✨ AI 生成回复";
-        $("rp_send").disabled = false;
-        $("rp_send").textContent = "↑ 发送";
-        // Default language: match original; English-ish → en, else zh.
         const looksEnglish = /^[\x00-\x7f\s]*$/.test(
           (item.subject || "") + "\n" + (item.body || "").slice(0, 400),
         );
         $("rp_lang").value = looksEnglish ? "en" : "zh";
-        // Body starts with a blank line + the quoted original.
         $("rp_body").value = "\n\n" + buildReplyQuote(item);
 
-        // Show overlay.
         $("view_reply").classList.add("open");
         $("view_reply").setAttribute("aria-hidden", "false");
 
-        // Fire the English-only reply-summary call in the background.
-        // Empty summary → panel stays hidden (non-English or server opted out).
-        $("rp_summary_panel").style.display = "none";
-        $("rp_summary_body").textContent = "正在读取…";
+        // English-only pre-flight summary, background fetch.
         try {
           const sres = await apiJson(`/api/emails/${encodeURIComponent(emailId)}/reply-summary`);
           if (sres && sres.is_english && sres.summary) {
@@ -1589,20 +1599,37 @@
         } catch (_) { /* summary is a nicety, never block reply */ }
       }
 
+      function openCompose() {
+        State.compose = { mode: "new", originalId: null, item: null };
+        State.replying = State.compose;
+        resetComposer();
+        $("rp_title").textContent = "写新邮件";
+        $("rp_intent_label").textContent =
+          "撰写意图(告诉 AI 你想说什么,一两句话即可;也可以直接在下面手写正文)";
+        $("rp_to").value = "";
+        $("rp_subject").value = "";
+        $("rp_body").value = "";
+        $("rp_generate").textContent = "✨ AI 生成正文";
+        $("rp_lang").value = "zh";
+        $("view_reply").classList.add("open");
+        $("view_reply").setAttribute("aria-hidden", "false");
+      }
+
       function closeReply() {
-        // Hash change triggers the actual cleanup in router().
-        if (State.replying && State.replying.originalId) {
-          location.hash = "#/mail/" + encodeURIComponent(State.replying.originalId);
+        // Hash change triggers the actual cleanup in router(). Pick the
+        // destination based on whether we came from a mail detail.
+        if (State.compose && State.compose.mode === "reply" && State.compose.originalId) {
+          location.hash = "#/mail/" + encodeURIComponent(State.compose.originalId);
         } else {
           location.hash = "#/";
         }
       }
 
       async function generateReply() {
-        if (!State.replying) return;
+        if (!State.compose) return;
         const intent = ($("rp_intent").value || "").trim();
         if (!intent) {
-          toast("请先填写回复意图", "error");
+          toast(State.compose.mode === "reply" ? "请先填写回复意图" : "请先填写撰写意图", "error");
           $("rp_intent").focus();
           return;
         }
@@ -1612,26 +1639,32 @@
         btn.disabled = true;
         btn.textContent = "生成中…";
         try {
-          const res = await apiJson(
-            `/api/emails/${encodeURIComponent(State.replying.originalId)}/generate-reply`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ intent, language }),
-            },
-          );
-          const newReply = (res.reply_text || "").trimEnd();
-          // Splice: keep「-------- 原邮件 --------」intact, replace above it.
-          const bodyEl = $("rp_body");
-          const body = bodyEl.value;
-          const marker = "-------- 原邮件 --------";
-          const idx = body.indexOf(marker);
-          if (idx >= 0) {
-            bodyEl.value = `${newReply}\n\n${body.slice(idx)}`;
+          let url, payload;
+          if (State.compose.mode === "reply") {
+            url = `/api/emails/${encodeURIComponent(State.compose.originalId)}/generate-reply`;
+            payload = { intent, language };
           } else {
-            bodyEl.value = newReply;
+            url = "/api/compose-draft";
+            payload = { intent, language };
           }
-          toast("已生成回复草稿,请检查后发送", "success");
+          const res = await apiJson(url, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const newText = ((res.reply_text || res.body_text) || "").trimEnd();
+          const bodyEl = $("rp_body");
+          if (State.compose.mode === "reply") {
+            // Splice: keep「-------- 原邮件 --------」intact, replace above it.
+            const body = bodyEl.value;
+            const marker = "-------- 原邮件 --------";
+            const idx = body.indexOf(marker);
+            if (idx >= 0) bodyEl.value = `${newText}\n\n${body.slice(idx)}`;
+            else bodyEl.value = newText;
+          } else {
+            bodyEl.value = newText;
+          }
+          toast("已生成草稿,请检查后发送", "success");
         } catch (err) {
           toast("生成失败:" + err.message, "error");
         } finally {
@@ -1641,7 +1674,7 @@
       }
 
       async function sendReply() {
-        if (!State.replying) return;
+        if (!State.compose) return;
         const to = ($("rp_to").value || "").trim();
         const subject = ($("rp_subject").value || "").trim();
         const body = $("rp_body").value || "";
@@ -1653,20 +1686,21 @@
         const oldLabel = btn.textContent;
         btn.textContent = "发送中…";
         try {
+          const payload = { to, subject, body };
+          if (State.compose.mode === "reply" && State.compose.originalId) {
+            payload.reply_to_inbox_id = State.compose.originalId;
+          }
           await apiJson("/api/send", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              to,
-              subject,
-              body,
-              reply_to_inbox_id: State.replying.originalId,
-            }),
+            body: JSON.stringify(payload),
           });
           toast("发送成功", "success");
-          // Flip the original to 已回复 locally so the list reflects it
-          // without an immediate refetch.
-          if (State.currentEmail && State.currentEmail.id === State.replying.originalId) {
+          if (
+            State.compose.mode === "reply" &&
+            State.currentEmail &&
+            State.currentEmail.id === State.compose.originalId
+          ) {
             State.currentEmail.replied = true;
           }
           closeReply();
@@ -1727,11 +1761,16 @@
           );
           return;
         }
-        // Not on a reply route anymore — make sure the overlay is closed
-        // (handles the Back gesture from the reply view).
+        if (h === "#/compose") {
+          openCompose();
+          return;
+        }
+        // Not on a composer route anymore — make sure the overlay is closed
+        // (handles the Back gesture from the reply/compose view).
         if ($("view_reply").classList.contains("open")) {
           $("view_reply").classList.remove("open");
           $("view_reply").setAttribute("aria-hidden", "true");
+          State.compose = null;
           State.replying = null;
         }
         const mailMatch = h.match(/^#\/mail\/(.+)$/);
@@ -1756,6 +1795,10 @@
       $("btn_back").onclick = goBack;
       $("btn_refresh").onclick = doRefresh;
       $("drw_receive").onclick = doReceive;
+      $("drw_compose").onclick = () => {
+        closeDrawer();
+        location.hash = "#/compose";
+      };
       $("drw_logout").onclick = doLogout;
       $("acct_select").onchange = (e) => switchAccount(e.target.value);
       $("act_reply").onclick = () => {
