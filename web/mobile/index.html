@@ -500,13 +500,37 @@
         text-align: center;
         flex-shrink: 0;
       }
-      .folder-row .count {
+      .folder-row .counts {
         margin-left: auto;
+        display: inline-flex;
+        gap: 4px;
+        align-items: center;
+        flex-shrink: 0;
+      }
+      .folder-row .count {
         font-size: 12px;
         color: var(--text-subtle);
         font-weight: 400;
+        padding: 1px 6px;
+        border-radius: 10px;
+        background: transparent;
+        min-width: 16px;
+        text-align: center;
       }
       .folder-row.active .count { color: var(--primary); }
+      /* 重要 · 待处理 — red solid pill, mirrors desktop. Always stands out
+         regardless of the folder-row active state. */
+      .folder-row .count-important {
+        background: #dc2626;
+        color: #fff;
+        font-weight: 600;
+      }
+      /* 重要 · 已处理 — red outline pill. */
+      .folder-row .count-important-handled {
+        background: transparent;
+        color: #dc2626;
+        border: 1px solid #dc2626;
+      }
       .drawer-foot {
         padding: 10px 16px 14px;
         border-top: 1px solid var(--border);
@@ -842,7 +866,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-n (收取修复)
+          build 20261130-o (目录计数)
         </div>
       </div>
     </aside>
@@ -1080,7 +1104,12 @@
         // first intent after opening the app is "did anything important come
         // in". 全部 is one tap away from the drawer.
         currentFolder: SPECIAL_IMPORTANT,
-        emails: [],  // EmailRecord[]
+        // allEmails holds every non-deleted inbound record for the active
+        // account — the single source of truth the folder-filter + count-
+        // badges derive from, mirroring desktop's `allEmails` global. `emails`
+        // is just allEmails filtered by currentFolder for the current render.
+        allEmails: [],  // EmailRecord[] — full set
+        emails: [],     // EmailRecord[] — filtered subset for the list
         currentEmail: null,  // EmailRecord | null
         // {mode: "reply"|"new", originalId, item, draftId, initial} while the
         // composer overlay is open. `replying` is a legacy alias for `compose`
@@ -1153,31 +1182,68 @@
         renderDrawerFolders();
       }
 
+      // Full-fetch every non-deleted record for the active account once,
+      // then filter client-side per currentFolder. This is what desktop
+      // does, and it lets the drawer show per-folder counts without a
+      // second round-trip (counts come from State.allEmails).
       async function loadEmails() {
         $("view_root").innerHTML = `<div class="list-loading"><span class="spinner"></span> 加载中…</div>`;
         try {
-          let url = "/api/emails";
-          if (State.currentFolder === SPECIAL_IMPORTANT) {
-            url += "?important=true";
-          } else if (State.currentFolder === SPECIAL_HANDLED) {
-            url += "?important=true";  // then filter client-side
-          } else if (State.currentFolder && State.currentFolder !== DEFAULT_FOLDER) {
-            url += `?category=${encodeURIComponent(State.currentFolder)}`;
-          }
-          let items = await apiJson(url);
-          // "曾经重要" = important AND handled
-          if (State.currentFolder === SPECIAL_HANDLED) {
-            items = items.filter((x) => x.handled);
-          } else if (State.currentFolder === SPECIAL_IMPORTANT) {
-            items = items.filter((x) => !x.handled);
-          }
-          // Hide soft-deleted
-          items = items.filter((x) => !x.deleted);
-          State.emails = items;
+          const items = await apiJson("/api/emails");
+          State.allEmails = Array.isArray(items)
+            ? items.filter((x) => !x.deleted)
+            : [];
+          applyFolderFilter();
+          renderDrawerFolders();  // counts just changed
           renderList();
         } catch (err) {
           $("view_root").innerHTML = `<div class="list-empty">加载失败:${err.message}</div>`;
         }
+      }
+
+      // Derive State.emails from State.allEmails + State.currentFolder.
+      // Safe to call without re-fetching; used on folder switch.
+      function applyFolderFilter() {
+        const all = State.allEmails || [];
+        let items;
+        if (State.currentFolder === SPECIAL_IMPORTANT) {
+          items = all.filter((x) => x.important && !x.handled);
+        } else if (State.currentFolder === SPECIAL_HANDLED) {
+          items = all.filter((x) => x.important && x.handled);
+        } else if (State.currentFolder && State.currentFolder !== DEFAULT_FOLDER) {
+          items = all.filter((x) => (x.category || "") === State.currentFolder);
+        } else {
+          items = all.slice();
+        }
+        State.emails = items;
+      }
+
+      // Per-folder rollups for the drawer badges. Mirrors desktop's
+      // computeCounts() shape — total/important/importantHandled keyed by
+      // folder name (or virtual key). Path parts aggregate up the tree
+      // (parent includes descendants), so a "工作/紧急" email adds to both.
+      function computeFolderCounts() {
+        const total = { [DEFAULT_FOLDER]: 0, [SPECIAL_IMPORTANT]: 0, [SPECIAL_HANDLED]: 0 };
+        const important = { [DEFAULT_FOLDER]: 0 };
+        const importantHandled = { [DEFAULT_FOLDER]: 0 };
+        for (const item of (State.allEmails || [])) {
+          total[DEFAULT_FOLDER]++;
+          const pending  = item.important && !item.handled;
+          const formerly = item.important &&  item.handled;
+          if (pending)  { total[SPECIAL_IMPORTANT]++;  important[DEFAULT_FOLDER]++; }
+          if (formerly) { total[SPECIAL_HANDLED]++;    importantHandled[DEFAULT_FOLDER]++; }
+          const cat = item.category || "";
+          if (!cat) continue;
+          const parts = cat.split("/");
+          let acc = "";
+          for (const seg of parts) {
+            acc = acc ? `${acc}/${seg}` : seg;
+            total[acc] = (total[acc] || 0) + 1;
+            if (pending)  important[acc] = (important[acc] || 0) + 1;
+            if (formerly) importantHandled[acc] = (importantHandled[acc] || 0) + 1;
+          }
+        }
+        return { total, important, importantHandled };
       }
 
       // ===== Rendering =====
@@ -1188,9 +1254,35 @@
         return key;
       }
 
+      // Build the counts markup for a given folder key.
+      //   - 重要 row: red solid pill with ⭐·待处理 count (falls back to total)
+      //   - 曾经重要 row: red outline pill with ⭐·已处理 count
+      //   - 全部 row: plain total
+      //   - Real category: optional red pill for ⭐·待处理 + plain total
+      function folderCountsHtml(key, counts) {
+        const { total, important, importantHandled } = counts;
+        const parts = [];
+        const tot = total[key] || 0;
+        const imP = important[key] || 0;
+        const imH = importantHandled[key] || 0;
+        if (key === SPECIAL_IMPORTANT) {
+          if (imP > 0) parts.push(`<span class="count count-important" title="重要·待处理">${imP}</span>`);
+          else if (tot > 0) parts.push(`<span class="count">${tot}</span>`);
+        } else if (key === SPECIAL_HANDLED) {
+          if (imH > 0) parts.push(`<span class="count count-important-handled" title="重要·已处理">${imH}</span>`);
+          else if (tot > 0) parts.push(`<span class="count">${tot}</span>`);
+        } else {
+          // 全部 + real folders: important-pending pill first, then total.
+          if (imP > 0) parts.push(`<span class="count count-important" title="重要·待处理">${imP}</span>`);
+          if (tot > 0) parts.push(`<span class="count">${tot}</span>`);
+        }
+        return parts.length ? `<span class="counts">${parts.join("")}</span>` : "";
+      }
+
       function renderDrawerFolders() {
         const root = $("drw_folders");
         root.innerHTML = "";
+        const counts = computeFolderCounts();
         // Virtual folders first (重要 / 曾经重要 / 全部), then real categories.
         // Order mirrors desktop: 收件 → 重要 → 曾经重要 → 全部 → 用户分类.
         // "全部" is purely virtual — /api/folders never returns it; it means
@@ -1204,8 +1296,8 @@
           const row = document.createElement("div");
           row.className =
             "folder-row" + (State.currentFolder === s.key ? " active" : "");
-          row.innerHTML = `<span class="glyph">${s.glyph}</span><span></span>`;
-          row.querySelector("span:last-child").textContent = s.label;
+          row.innerHTML = `<span class="glyph">${s.glyph}</span><span class="name"></span>${folderCountsHtml(s.key, counts)}`;
+          row.querySelector(".name").textContent = s.label;
           row.onclick = () => selectFolder(s.key);
           root.appendChild(row);
         }
@@ -1217,8 +1309,8 @@
           row.className =
             "folder-row" + (State.currentFolder === f ? " active" : "");
           const glyph = f === "垃圾邮件" ? "🗑" : (f === "未分类" ? "?" : "📁");
-          row.innerHTML = `<span class="glyph">${glyph}</span><span></span>`;
-          row.querySelector("span:last-child").textContent = f;
+          row.innerHTML = `<span class="glyph">${glyph}</span><span class="name"></span>${folderCountsHtml(f, counts)}`;
+          row.querySelector(".name").textContent = f;
           row.onclick = () => selectFolder(f);
           root.appendChild(row);
         }
@@ -1594,7 +1686,10 @@
         closeDrawer();
         location.hash = "#/";
         renderDrawerFolders();
-        loadEmails();
+        // No refetch — allEmails already holds everything. Just slice and
+        // re-render. Keeps folder-switch instant.
+        applyFolderFilter();
+        renderList();
       }
 
       async function openMail(id) {
@@ -1737,6 +1832,16 @@
       // open the suggest sheet and fetch the AI candidate in the
       // background. Same "flip-first, suggest-after" pattern as desktop —
       // a slow LLM never delays the toggle itself.
+      // Merge a server-echoed email update into State.allEmails so drawer
+      // counts stay in sync after local mutations. The caller still owns
+      // State.currentEmail (which is usually the same object reference).
+      function patchEmailInAll(id, patch) {
+        const list = State.allEmails || [];
+        const idx = list.findIndex((x) => x.id === id);
+        if (idx < 0) return;
+        list[idx] = { ...list[idx], ...patch };
+      }
+
       async function toggleImportant() {
         if (!State.currentEmail) return;
         const e = State.currentEmail;
@@ -1749,6 +1854,8 @@
           });
           e.important = updated.important;
           e.handled = updated.handled;
+          patchEmailInAll(e.id, { important: updated.important, handled: updated.handled });
+          renderDrawerFolders();
           syncBottombar(e);
           toast(next ? "已标为重要,正在分析经验…" : "已取消重要,正在分析经验…", "success");
           openSuggestSheet(e, next ? "mark" : "unmark");
@@ -1972,6 +2079,8 @@
           });
           e.handled = updated.handled;
           e.important = updated.important;
+          patchEmailInAll(e.id, { important: updated.important, handled: updated.handled });
+          renderDrawerFolders();
           syncBottombar(e);
           toast(next ? "已标为已处理" : "已恢复为重要", "success");
         } catch (err) {
@@ -1989,8 +2098,11 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ deleted: true }),
           });
-          // Remove from the in-memory list so a Back shows the updated set.
+          // Drop from both allEmails and the filtered view so Back shows a
+          // fresh set and the drawer counts drop by one.
+          State.allEmails = (State.allEmails || []).filter((x) => x.id !== e.id);
           State.emails = State.emails.filter((x) => x.id !== e.id);
+          renderDrawerFolders();
           toast("已移到回收站", "success");
           goBack();
         } catch (err) {
