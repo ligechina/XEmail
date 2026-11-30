@@ -762,13 +762,16 @@
         <button class="drawer-action" id="drw_compose">
           ✍️ 写新邮件
         </button>
+        <button class="drawer-action" id="drw_drafts">
+          📝 草稿 <span id="drw_drafts_count" style="color:var(--text-muted);font-weight:400"></span>
+        </button>
         <a class="drawer-action" href="/settings">⚙ 设置(桌面视图)</a>
         <a class="drawer-action secondary" href="/?desktop=1">
           切换到桌面版
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-f (compose)
+          build 20261130-g (drafts)
         </div>
       </div>
     </aside>
@@ -779,7 +782,10 @@
     <section class="reply-view" id="view_reply" aria-hidden="true">
       <div class="reply-topbar">
         <button class="icon-btn" id="rp_back" aria-label="取消">←</button>
-        <div class="title" id="rp_title">回复</div>
+        <div class="title">
+          <div id="rp_title">回复</div>
+          <div id="rp_save_status" style="font-size:11px;color:var(--text-muted);font-weight:400;margin-top:1px"></div>
+        </div>
         <button class="reply-send-btn" id="rp_send">↑ 发送</button>
       </div>
       <div class="reply-body">
@@ -955,18 +961,27 @@
         currentFolder: DEFAULT_FOLDER,
         emails: [],  // EmailRecord[]
         currentEmail: null,  // EmailRecord | null
-        // {mode: "reply"|"new", originalId, item} while the composer overlay is open.
-        // `replying` is a legacy alias for `compose` kept for the earlier code
-        // path that only knew about reply — both point at the same object.
+        // {mode: "reply"|"new", originalId, item, draftId, initial} while the
+        // composer overlay is open. `replying` is a legacy alias for `compose`
+        // kept for the earlier code path that only knew about reply — both
+        // point at the same object.
         compose: null,
         replying: null,
+        drafts: [],  // cached /api/drafts response, refreshed on drawer open
       };
+
+      // Debounce handle for the composer's auto-save loop.
+      let _draftSaveTimer = null;
 
       // ===== Drawer open/close =====
       function openDrawer() {
         $("drawer").classList.add("open");
         $("scrim").classList.add("open");
         $("drawer").setAttribute("aria-hidden", "false");
+        // Refresh the drafts badge each time the drawer opens — cheap
+        // request, keeps the number from going stale while the user is
+        // flipping between composer sessions.
+        loadDraftsCount();
       }
       function closeDrawer() {
         $("drawer").classList.remove("open");
@@ -1550,6 +1565,74 @@
         $("rp_send").textContent = "↑ 发送";
         $("rp_summary_panel").style.display = "none";
         $("rp_summary_body").textContent = "正在读取…";
+        $("rp_save_status").textContent = "";
+        if (_draftSaveTimer) { clearTimeout(_draftSaveTimer); _draftSaveTimer = null; }
+      }
+
+      // Snapshot the composer fields so auto-save can tell whether the user
+      // actually typed anything beyond the pristine pre-filled state.
+      function snapshotComposerInitial() {
+        return {
+          to: $("rp_to").value,
+          cc: "",  // cc/bcc fields not yet exposed on mobile
+          bcc: "",
+          subject: $("rp_subject").value,
+          body: $("rp_body").value,
+        };
+      }
+
+      function composerIsDirty() {
+        if (!State.compose || !State.compose.initial) return false;
+        const init = State.compose.initial;
+        return (
+          $("rp_to").value !== init.to ||
+          $("rp_subject").value !== init.subject ||
+          $("rp_body").value !== init.body
+        );
+      }
+
+      function composerIsEmpty() {
+        return (
+          !$("rp_to").value.trim() &&
+          !$("rp_subject").value.trim() &&
+          !$("rp_body").value.trim()
+        );
+      }
+
+      // Called from the input listeners on to/subject/body. Debounced 3s.
+      function scheduleDraftSave() {
+        if (_draftSaveTimer) clearTimeout(_draftSaveTimer);
+        _draftSaveTimer = setTimeout(saveDraftNow, 3000);
+      }
+
+      async function saveDraftNow() {
+        _draftSaveTimer = null;
+        if (!State.compose) return;
+        if (composerIsEmpty()) return;        // all-blank form — nothing worth saving
+        if (!composerIsDirty()) return;       // unchanged from pre-filled state
+        const payload = {
+          to: $("rp_to").value.trim(),
+          subject: $("rp_subject").value,
+          body: $("rp_body").value,
+        };
+        if (State.compose.draftId) payload.id = State.compose.draftId;
+        try {
+          const res = await apiJson("/api/drafts", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          State.compose.draftId = res.id;
+          // After a successful save the "clean" baseline moves to what we
+          // just persisted; subsequent edits will be flagged dirty again.
+          State.compose.initial = snapshotComposerInitial();
+          const d = new Date();
+          const hh = String(d.getHours()).padStart(2, "0");
+          const mm = String(d.getMinutes()).padStart(2, "0");
+          $("rp_save_status").textContent = `✓ 已保存 ${hh}:${mm}`;
+        } catch (err) {
+          $("rp_save_status").textContent = "⚠ 草稿保存失败";
+        }
       }
 
       async function openReply(emailId) {
@@ -1568,7 +1651,7 @@
           const bodyRes = await apiJson(`/api/emails/${encodeURIComponent(emailId)}/body`);
           item = { ...item, ...bodyRes };
         } catch (_) { /* best-effort — body may be empty */ }
-        State.compose = { mode: "reply", originalId: emailId, item };
+        State.compose = { mode: "reply", originalId: emailId, item, draftId: null, initial: null };
         State.replying = State.compose;  // legacy alias; one more pass could drop it
 
         resetComposer();
@@ -1585,6 +1668,9 @@
         );
         $("rp_lang").value = looksEnglish ? "en" : "zh";
         $("rp_body").value = "\n\n" + buildReplyQuote(item);
+        // Pristine snapshot — auto-save will only trigger once the user
+        // changes something.
+        State.compose.initial = snapshotComposerInitial();
 
         $("view_reply").classList.add("open");
         $("view_reply").setAttribute("aria-hidden", "false");
@@ -1600,7 +1686,7 @@
       }
 
       function openCompose() {
-        State.compose = { mode: "new", originalId: null, item: null };
+        State.compose = { mode: "new", originalId: null, item: null, draftId: null, initial: null };
         State.replying = State.compose;
         resetComposer();
         $("rp_title").textContent = "写新邮件";
@@ -1611,11 +1697,136 @@
         $("rp_body").value = "";
         $("rp_generate").textContent = "✨ AI 生成正文";
         $("rp_lang").value = "zh";
+        State.compose.initial = snapshotComposerInitial();
         $("view_reply").classList.add("open");
         $("view_reply").setAttribute("aria-hidden", "false");
       }
 
-      function closeReply() {
+      // Resume editing an existing draft. Loads the draft into the composer
+      // in "new" mode (reply context — which draft records don't preserve —
+      // is already baked into the body as the quote block).
+      function openDraftById(draftId) {
+        const d = (State.drafts || []).find((x) => x.id === draftId);
+        if (!d) {
+          toast("草稿不存在或已删除", "error");
+          location.hash = "#/drafts";
+          return;
+        }
+        State.compose = {
+          mode: "new",
+          originalId: null,
+          item: null,
+          draftId: d.id,
+          initial: null,
+        };
+        State.replying = State.compose;
+        resetComposer();
+        $("rp_title").textContent = d.subject ? d.subject : "草稿";
+        $("rp_intent_label").textContent =
+          "撰写意图(告诉 AI 你想说什么,一两句话即可;也可以直接在下面手写正文)";
+        $("rp_to").value = d.to || "";
+        $("rp_subject").value = d.subject || "";
+        $("rp_body").value = d.body || "";
+        $("rp_generate").textContent = "✨ AI 生成正文";
+        $("rp_lang").value = "zh";
+        State.compose.initial = snapshotComposerInitial();
+        $("rp_save_status").textContent = "草稿编辑中";
+        $("view_reply").classList.add("open");
+        $("view_reply").setAttribute("aria-hidden", "false");
+      }
+
+      // ===== Drafts list view =====
+      async function loadDraftsCount() {
+        try {
+          State.drafts = await apiJson("/api/drafts");
+        } catch (_) {
+          State.drafts = [];
+        }
+        const badge = $("drw_drafts_count");
+        if (badge) badge.textContent = State.drafts.length ? `(${State.drafts.length})` : "";
+      }
+
+      async function renderDraftsList() {
+        State.currentEmail = null;
+        $("title_main").textContent = "草稿箱";
+        $("title_sub").textContent = "";
+        $("btn_back").style.display = "";
+        $("btn_refresh").style.display = "none";
+        $("bottombar").style.display = "none";
+        $("main_scroll").classList.remove("with-bottombar");
+
+        const root = $("view_root");
+        root.innerHTML = `<div class="list-loading"><span class="spinner"></span> 加载中…</div>`;
+        try {
+          State.drafts = await apiJson("/api/drafts");
+        } catch (err) {
+          root.innerHTML = `<div class="list-empty">加载失败:${err.message}</div>`;
+          return;
+        }
+        // Keep the drawer badge in sync.
+        const badge = $("drw_drafts_count");
+        if (badge) badge.textContent = State.drafts.length ? `(${State.drafts.length})` : "";
+
+        if (State.drafts.length === 0) {
+          root.innerHTML = `<div class="list-empty">还没有草稿。<br>在写邮件时,离开前会自动保存到这里。</div>`;
+          return;
+        }
+
+        root.innerHTML = "";
+        for (const d of State.drafts) {
+          const subject = (d.subject || "").trim() || "(无主题)";
+          const preview = (d.body || "").trim().slice(0, 80).replace(/\s+/g, " ") || "(空正文)";
+          const to = d.to || "(无收件人)";
+          const row = document.createElement("div");
+          row.className = "mail-row";
+          row.innerHTML = `
+            <div class="dot-col"><div class="dot" style="background:transparent"></div></div>
+            <div class="body-col">
+              <div class="top-line">
+                <div class="from"></div>
+                <div class="time"></div>
+              </div>
+              <div class="subject"></div>
+              <div class="snippet"></div>
+            </div>
+            <button class="draft-del-btn" aria-label="删除草稿"
+              style="border:0;background:transparent;color:var(--danger);font-size:20px;padding:4px 10px;align-self:center">🗑</button>
+          `;
+          row.querySelector(".from").textContent = `→ ${to}`;
+          row.querySelector(".time").textContent = fmtTime(d.updated_at);
+          row.querySelector(".subject").textContent = subject;
+          row.querySelector(".snippet").textContent = preview;
+          row.addEventListener("click", (e) => {
+            if (e.target.classList.contains("draft-del-btn")) return;
+            location.hash = "#/draft/" + encodeURIComponent(d.id);
+          });
+          row.querySelector(".draft-del-btn").addEventListener("click", async (e) => {
+            e.stopPropagation();
+            if (!confirm("删除这份草稿?")) return;
+            try {
+              await apiJson(`/api/drafts/${encodeURIComponent(d.id)}`, { method: "DELETE" });
+              State.drafts = State.drafts.filter((x) => x.id !== d.id);
+              toast("已删除", "success");
+              renderDraftsList();
+            } catch (err) {
+              toast("删除失败:" + err.message, "error");
+            }
+          });
+          root.appendChild(row);
+        }
+      }
+
+      async function closeReply() {
+        // Flush any pending debounced save BEFORE the hash change wipes
+        // State.compose — otherwise the user loses the last few seconds
+        // of typing.
+        if (_draftSaveTimer) {
+          clearTimeout(_draftSaveTimer);
+          _draftSaveTimer = null;
+          try { await saveDraftNow(); } catch (_) {}
+        } else if (composerIsDirty() && !composerIsEmpty()) {
+          try { await saveDraftNow(); } catch (_) {}
+        }
         // Hash change triggers the actual cleanup in router(). Pick the
         // destination based on whether we came from a mail detail.
         if (State.compose && State.compose.mode === "reply" && State.compose.originalId) {
@@ -1696,6 +1907,15 @@
             body: JSON.stringify(payload),
           });
           toast("发送成功", "success");
+          // Successful send supersedes the draft — throw it away.
+          if (State.compose && State.compose.draftId) {
+            try {
+              await apiJson(`/api/drafts/${encodeURIComponent(State.compose.draftId)}`, {
+                method: "DELETE",
+              });
+            } catch (_) { /* non-fatal — a stale draft is cosmetic */ }
+            State.compose.draftId = null;
+          }
           if (
             State.compose.mode === "reply" &&
             State.currentEmail &&
@@ -1703,6 +1923,10 @@
           ) {
             State.currentEmail.replied = true;
           }
+          // Mark composer clean so closeReply's flush doesn't resurrect
+          // the just-deleted draft.
+          if (State.compose) State.compose.initial = snapshotComposerInitial();
+          if (_draftSaveTimer) { clearTimeout(_draftSaveTimer); _draftSaveTimer = null; }
           closeReply();
         } catch (err) {
           toast("发送失败:" + err.message, "error");
@@ -1765,6 +1989,19 @@
           openCompose();
           return;
         }
+        const draftMatch = h.match(/^#\/draft\/(.+)$/);
+        if (draftMatch) {
+          // Need the drafts cached — if missing, fetch first.
+          (async () => {
+            if (!State.drafts || State.drafts.length === 0) await loadDraftsCount();
+            openDraftById(decodeURIComponent(draftMatch[1]));
+          })();
+          return;
+        }
+        if (h === "#/drafts") {
+          renderDraftsList();
+          return;
+        }
         // Not on a composer route anymore — make sure the overlay is closed
         // (handles the Back gesture from the reply/compose view).
         if ($("view_reply").classList.contains("open")) {
@@ -1799,6 +2036,17 @@
         closeDrawer();
         location.hash = "#/compose";
       };
+      $("drw_drafts").onclick = () => {
+        closeDrawer();
+        location.hash = "#/drafts";
+      };
+      // Draft auto-save: watch the three fields the user can edit and
+      // schedule a debounced save after each input. Listeners stay installed
+      // for the life of the page; saveDraftNow guards on State.compose and
+      // dirty-check so events fired outside a composer session no-op.
+      $("rp_to").addEventListener("input", scheduleDraftSave);
+      $("rp_subject").addEventListener("input", scheduleDraftSave);
+      $("rp_body").addEventListener("input", scheduleDraftSave);
       $("drw_logout").onclick = doLogout;
       $("acct_select").onchange = (e) => switchAccount(e.target.value);
       $("act_reply").onclick = () => {
