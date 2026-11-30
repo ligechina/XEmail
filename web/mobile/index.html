@@ -649,28 +649,46 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-c
+          build 20261130-d
         </div>
       </div>
     </aside>
 
-    <!-- Importance reason sheet: slide-up from bottom. The scrim is shared
-         with the drawer (same .scrim element). -->
+    <!-- AI 建议经验 sheet: opens after ⭐ is flipped. The backend LLM
+         distills a candidate experience from (email + mark/unmark), we
+         show it editable, and the user chooses add / reuse / skip. Mirrors
+         desktop's experience_suggest_modal. The scrim is shared with the
+         drawer (same .scrim element). -->
     <aside class="sheet" id="imp_sheet" aria-hidden="true">
-      <h3 id="imp_sheet_title">为何重要?</h3>
+      <h3>AI 建议经验</h3>
       <div class="email-summary" id="imp_sheet_summary"></div>
-      <p class="hint">
-        说明你的判断理由。系统会结合邮件内容把它整理成一条简短经验,影响以后类似邮件的判断。
-      </p>
-      <textarea
-        id="imp_sheet_reason"
-        placeholder="例:发件人是导师,且主题包含明确截止日期。"
-        rows="4"
-      ></textarea>
+
+      <div id="imp_sheet_loading" class="hint" style="padding:16px 0;text-align:center">
+        <span class="spinner"></span> 正在分析并生成候选经验…
+      </div>
+
+      <div id="imp_sheet_content" style="display:none">
+        <div id="imp_sheet_dup_hint"
+             style="display:none;font-size:12px;background:var(--surface-muted);border-radius:8px;padding:8px 10px;margin-bottom:8px;color:var(--text)"></div>
+        <div style="font-size:12px;color:var(--text-muted);margin-bottom:6px">
+          候选经验(可编辑)
+        </div>
+        <textarea
+          id="imp_sheet_text"
+          placeholder="大模型会在这里生成一条候选经验…"
+          rows="4"
+        ></textarea>
+        <div id="imp_sheet_reason"
+             style="font-size:12px;color:var(--text-muted);margin-top:8px;line-height:1.5"></div>
+      </div>
+
+      <div id="imp_sheet_error"
+           style="display:none;font-size:12px;color:var(--danger);margin-top:8px;line-height:1.5"></div>
+
       <div class="sheet-actions">
-        <button id="imp_sheet_cancel">取消</button>
-        <button id="imp_sheet_skip" title="只翻转标记,不记录经验">直接执行</button>
-        <button id="imp_sheet_submit" class="primary">确认</button>
+        <button id="imp_sheet_skip">跳过</button>
+        <button id="imp_sheet_reuse" style="display:none">复用现有</button>
+        <button id="imp_sheet_add" class="primary">＋ 新增经验</button>
       </div>
     </aside>
 
@@ -1108,106 +1126,148 @@
         }
       }
 
-      // Holds the email + direction while the importance sheet is open.
+      // State for the AI-suggest sheet. Set on open, cleared on close.
+      // direction ∈ "mark" | "unmark" — mirrors the flip we already applied.
       let IMPORTANCE_PENDING = null;
-
-      function openImportanceSheet() {
-        if (!State.currentEmail) return;
-        const e = State.currentEmail;
-        const markImportant = !e.important;
-        IMPORTANCE_PENDING = { item: e, markImportant };
-        $("imp_sheet_title").textContent = markImportant ? "为何重要?" : "为何取消重要?";
-        const summary =
-          `${e.from_email || "(无发件人)"} · ${e.subject || "(无主题)"}`;
-        $("imp_sheet_summary").textContent = summary;
-        const reasonEl = $("imp_sheet_reason");
-        reasonEl.value = "";
-        reasonEl.placeholder = markImportant
-          ? "例:发件人是导师,且主题包含明确截止日期。"
-          : "例:只是群发通知,无需我亲自处理。";
-        const submitBtn = $("imp_sheet_submit");
-        submitBtn.disabled = false;
-        submitBtn.textContent = "确认";
-        $("imp_sheet").classList.add("open");
-        $("scrim").classList.add("open");
-        $("imp_sheet").setAttribute("aria-hidden", "false");
-        // Focus with a short delay so the keyboard animates in cleanly.
-        setTimeout(() => reasonEl.focus(), 220);
-      }
 
       function closeImportanceSheet() {
         $("imp_sheet").classList.remove("open");
         $("imp_sheet").setAttribute("aria-hidden", "true");
-        // Only close the scrim if the drawer isn't also using it.
         if (!$("drawer").classList.contains("open")) {
           $("scrim").classList.remove("open");
         }
         IMPORTANCE_PENDING = null;
       }
 
-      // Sheet entry point — replaces the old direct-POST toggle. ⭐ taps
-      // now always open the sheet; the sheet's 直接执行 button is the
-      // "flip without recording" path.
-      function toggleImportant() {
-        openImportanceSheet();
+      // Click ⭐: flip the flag FIRST (immediate visual feedback), then
+      // open the suggest sheet and fetch the AI candidate in the
+      // background. Same "flip-first, suggest-after" pattern as desktop —
+      // a slow LLM never delays the toggle itself.
+      async function toggleImportant() {
+        if (!State.currentEmail) return;
+        const e = State.currentEmail;
+        const next = !e.important;
+        try {
+          const updated = await apiJson(`/api/emails/${encodeURIComponent(e.id)}/update`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ important: next }),
+          });
+          e.important = updated.important;
+          e.handled = updated.handled;
+          syncBottombar(e);
+          toast(next ? "已标为重要,正在分析经验…" : "已取消重要,正在分析经验…", "success");
+          openSuggestSheet(e, next ? "mark" : "unmark");
+        } catch (err) {
+          toast("更新失败:" + err.message, "error");
+        }
       }
 
-      async function submitImportanceSheet() {
-        if (!IMPORTANCE_PENDING) return;
-        const { item, markImportant } = IMPORTANCE_PENDING;
-        const reason = ($("imp_sheet_reason").value || "").trim();
-        if (!reason) {
-          toast("请填写理由后再确认", "error");
-          $("imp_sheet_reason").focus();
-          return;
-        }
-        const submitBtn = $("imp_sheet_submit");
-        submitBtn.disabled = true;
-        const oldLabel = submitBtn.textContent;
-        submitBtn.textContent = "提炼经验中…";
+      async function openSuggestSheet(item, direction) {
+        IMPORTANCE_PENDING = { item, direction, duplicateOf: null };
+        const summary = `${item.from_email || "(无发件人)"} · ${item.subject || "(无主题)"}  ·  ⭐ ${direction === "mark" ? "标为重要" : "取消重要"}`;
+        $("imp_sheet_summary").textContent = summary;
+
+        // Reset sheet to loading state.
+        $("imp_sheet_loading").style.display = "";
+        $("imp_sheet_content").style.display = "none";
+        $("imp_sheet_error").style.display = "none";
+        $("imp_sheet_dup_hint").style.display = "none";
+        $("imp_sheet_text").value = "";
+        $("imp_sheet_reason").textContent = "";
+        $("imp_sheet_add").disabled = true;
+        $("imp_sheet_reuse").style.display = "none";
+        $("imp_sheet_reuse").disabled = false;
+        $("imp_sheet_skip").disabled = false;
+
+        $("imp_sheet").classList.add("open");
+        $("scrim").classList.add("open");
+        $("imp_sheet").setAttribute("aria-hidden", "false");
+
+        let suggestion;
         try {
-          const res = await apiJson(
-            `/api/emails/${encodeURIComponent(item.id)}/importance-with-reason`,
+          suggestion = await apiJson(
+            `/api/emails/${encodeURIComponent(item.id)}/importance/suggest`,
             {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                email_id: item.id,
-                mark_important: markImportant,
-                reason,
-              }),
+              body: JSON.stringify({ direction }),
             },
           );
-          const updated = res.email || { ...item, important: markImportant };
-          item.important = updated.important;
-          item.handled = updated.handled;
-          syncBottombar(item);
-          toast(markImportant ? "已标为重要,经验已记录" : "已取消重要,经验已记录", "success");
-          closeImportanceSheet();
         } catch (err) {
-          toast(err.message || "更新失败", "error");
-          submitBtn.disabled = false;
-          submitBtn.textContent = oldLabel;
+          $("imp_sheet_loading").style.display = "none";
+          $("imp_sheet_error").style.display = "";
+          $("imp_sheet_error").textContent = "获取候选失败: " + (err.message || err);
+          return;
+        }
+
+        // The user may have closed the sheet or flipped another email
+        // while the request was in flight.
+        if (!IMPORTANCE_PENDING || IMPORTANCE_PENDING.item.id !== item.id) return;
+
+        $("imp_sheet_loading").style.display = "none";
+        $("imp_sheet_content").style.display = "";
+        const candidate = (suggestion.candidate_text || "").trim();
+        $("imp_sheet_text").value = candidate;
+        $("imp_sheet_add").disabled = !candidate;
+
+        if (suggestion.error && !candidate) {
+          $("imp_sheet_error").style.display = "";
+          $("imp_sheet_error").textContent = "❗ " + suggestion.error;
+        }
+        if (suggestion.reason) {
+          $("imp_sheet_reason").textContent = "💡 " + suggestion.reason;
+        }
+
+        IMPORTANCE_PENDING.duplicateOf = suggestion.duplicate_of || null;
+        if (suggestion.duplicate_of && suggestion.similar_text) {
+          $("imp_sheet_dup_hint").style.display = "";
+          $("imp_sheet_dup_hint").innerHTML =
+            "⚠️ 检测到与已有经验重复,建议直接复用:<br>" +
+            `<span style="margin-top:4px;display:inline-block">『${escapeHtml(suggestion.similar_text)}』</span>`;
+          $("imp_sheet_reuse").style.display = "";
         }
       }
 
-      async function skipImportanceSheet() {
-        if (!IMPORTANCE_PENDING) return;
-        const { item, markImportant } = IMPORTANCE_PENDING;
+      async function confirmSuggest(action) {
+        if (!IMPORTANCE_PENDING) { closeImportanceSheet(); return; }
+        const { item, duplicateOf } = IMPORTANCE_PENDING;
+        const btnAdd = $("imp_sheet_add");
+        const btnReuse = $("imp_sheet_reuse");
+        const btnSkip = $("imp_sheet_skip");
+        for (const b of [btnAdd, btnReuse, btnSkip]) b.disabled = true;
+        let body;
+        if (action === "add") {
+          body = { action: "add", text: ($("imp_sheet_text").value || "").trim() };
+        } else if (action === "reuse") {
+          body = { action: "reuse", reuse_id: duplicateOf };
+        } else {
+          body = { action: "skip" };
+        }
         try {
-          const updated = await apiJson(`/api/emails/${encodeURIComponent(item.id)}/update`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ important: markImportant }),
-          });
-          item.important = updated.important;
-          item.handled = updated.handled;
-          syncBottombar(item);
-          toast(markImportant ? "已标为重要" : "已取消重要", "success");
+          const res = await apiJson(
+            `/api/emails/${encodeURIComponent(item.id)}/importance/confirm`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(body),
+            },
+          );
+          if (res.status === "added") toast("已新增一条经验", "success");
+          else if (res.status === "reused") toast("已复用现有经验,未新增重复", "success");
+          else toast("经验未记录", "info");
           closeImportanceSheet();
         } catch (err) {
-          toast(err.message || "更新失败", "error");
+          toast(err.message || "操作失败", "error");
+          for (const b of [btnAdd, btnReuse, btnSkip]) b.disabled = false;
         }
+      }
+
+      // Tiny HTML-escape helper for inserting user text into the dup hint.
+      function escapeHtml(s) {
+        return String(s == null ? "" : s)
+          .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
       }
 
       async function toggleRead() {
@@ -1361,9 +1421,9 @@
       $("act_toggle_read").onclick = toggleRead;
       $("act_toggle_handled").onclick = toggleHandled;
       $("act_delete").onclick = deleteCurrent;
-      $("imp_sheet_cancel").onclick = closeImportanceSheet;
-      $("imp_sheet_skip").onclick = skipImportanceSheet;
-      $("imp_sheet_submit").onclick = submitImportanceSheet;
+      $("imp_sheet_skip").onclick = () => confirmSuggest("skip");
+      $("imp_sheet_reuse").onclick = () => confirmSuggest("reuse");
+      $("imp_sheet_add").onclick = () => confirmSuggest("add");
       window.addEventListener("hashchange", router);
 
       // Escape key on physical keyboards closes the open overlay.
