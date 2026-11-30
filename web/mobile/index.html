@@ -771,7 +771,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-g (drafts)
+          build 20261130-h (cc+replyall)
         </div>
       </div>
     </aside>
@@ -792,6 +792,16 @@
         <div class="reply-field">
           <div class="reply-label">收件人</div>
           <input type="text" id="rp_to" placeholder="to@example.com" />
+        </div>
+        <div class="reply-field">
+          <div class="reply-label">
+            抄送
+            <button type="button" id="rp_reply_all_btn"
+              style="display:none;margin-left:8px;border:0;background:transparent;color:var(--primary);font-size:12px;padding:2px 6px;cursor:pointer">
+              ↩↩ 填入回复全部
+            </button>
+          </div>
+          <input type="text" id="rp_cc" placeholder="(可选) cc1@example.com, cc2@example.com" />
         </div>
         <div class="reply-field">
           <div class="reply-label">主题</div>
@@ -1560,12 +1570,14 @@
       // Shared reset of the composer form between reply and new-mail modes.
       function resetComposer() {
         $("rp_intent").value = "";
+        $("rp_cc").value = "";
         $("rp_generate").disabled = false;
         $("rp_send").disabled = false;
         $("rp_send").textContent = "↑ 发送";
         $("rp_summary_panel").style.display = "none";
         $("rp_summary_body").textContent = "正在读取…";
         $("rp_save_status").textContent = "";
+        $("rp_reply_all_btn").style.display = "none";
         if (_draftSaveTimer) { clearTimeout(_draftSaveTimer); _draftSaveTimer = null; }
       }
 
@@ -1574,7 +1586,7 @@
       function snapshotComposerInitial() {
         return {
           to: $("rp_to").value,
-          cc: "",  // cc/bcc fields not yet exposed on mobile
+          cc: $("rp_cc").value,
           bcc: "",
           subject: $("rp_subject").value,
           body: $("rp_body").value,
@@ -1586,6 +1598,7 @@
         const init = State.compose.initial;
         return (
           $("rp_to").value !== init.to ||
+          $("rp_cc").value !== init.cc ||
           $("rp_subject").value !== init.subject ||
           $("rp_body").value !== init.body
         );
@@ -1594,9 +1607,65 @@
       function composerIsEmpty() {
         return (
           !$("rp_to").value.trim() &&
+          !$("rp_cc").value.trim() &&
           !$("rp_subject").value.trim() &&
           !$("rp_body").value.trim()
         );
+      }
+
+      // Parse a comma-separated address header into [{display, email}].
+      // Display is the raw piece ("Name <addr>" or "addr"); email is the
+      // lowercased address portion used for dedup.
+      function parseAddressList(s) {
+        if (!s) return [];
+        const out = [];
+        for (const piece of String(s).split(",")) {
+          const trimmed = piece.trim();
+          if (!trimmed) continue;
+          const m = trimmed.match(/<([^<>]+)>\s*$/);
+          const email = (m ? m[1] : trimmed).trim().toLowerCase();
+          if (!email || !email.includes("@")) continue;
+          out.push({ display: trimmed, email });
+        }
+        return out;
+      }
+
+      function selfEmailsLower() {
+        const self = new Set();
+        const active = (State.accounts || []).find((a) => a.id === State.activeAccountId);
+        const e = (active && active.settings && active.settings.sender_email || "").toLowerCase();
+        if (e) self.add(e);
+        return self;
+      }
+
+      // Fill the Cc field with every address on the original (To + Cc),
+      // minus self, minus the sender who's already on the reply's To.
+      // Mirrors desktop's replyAllToEmail.
+      function fillReplyAll() {
+        if (!State.compose || State.compose.mode !== "reply" || !State.compose.item) {
+          toast("仅在回复邮件时可用", "error");
+          return;
+        }
+        const item = State.compose.item;
+        const self = selfEmailsLower();
+        const fromAddrs = parseAddressList(item.from_raw || item.from_email || "");
+        const toAddrs = parseAddressList(item.to_raw || item.to_email || "");
+        const ccAddrs = parseAddressList(item.cc_raw || item.cc_email || "");
+        const seen = new Set();
+        for (const a of fromAddrs) seen.add(a.email);
+        const cc = [];
+        for (const list of [toAddrs, ccAddrs]) {
+          for (const a of list) {
+            if (self.has(a.email) || seen.has(a.email)) continue;
+            seen.add(a.email);
+            cc.push(a.display);
+          }
+        }
+        $("rp_cc").value = cc.join(", ");
+        if (cc.length === 0) toast("没有可抄送的其他收件人", "info");
+        else toast(`已填入 ${cc.length} 位抄送`, "success");
+        // Trigger a save of the new state.
+        scheduleDraftSave();
       }
 
       // Called from the input listeners on to/subject/body. Debounced 3s.
@@ -1612,6 +1681,7 @@
         if (!composerIsDirty()) return;       // unchanged from pre-filled state
         const payload = {
           to: $("rp_to").value.trim(),
+          cc: $("rp_cc").value.trim(),
           subject: $("rp_subject").value,
           body: $("rp_body").value,
         };
@@ -1668,6 +1738,13 @@
         );
         $("rp_lang").value = looksEnglish ? "en" : "zh";
         $("rp_body").value = "\n\n" + buildReplyQuote(item);
+        // Reply mode: offer the 回复全部 quick-fill. Only show when the
+        // original actually has other recipients to fill in.
+        const hasMoreRecipients = [
+          item.to_raw, item.to_email, item.cc_raw, item.cc_email,
+        ].some((s) => (s || "").includes(","))
+          || (item.cc_email || item.cc_raw || "").trim().length > 0;
+        $("rp_reply_all_btn").style.display = hasMoreRecipients ? "" : "none";
         // Pristine snapshot — auto-save will only trigger once the user
         // changes something.
         State.compose.initial = snapshotComposerInitial();
@@ -1725,6 +1802,7 @@
         $("rp_intent_label").textContent =
           "撰写意图(告诉 AI 你想说什么,一两句话即可;也可以直接在下面手写正文)";
         $("rp_to").value = d.to || "";
+        $("rp_cc").value = d.cc || "";
         $("rp_subject").value = d.subject || "";
         $("rp_body").value = d.body || "";
         $("rp_generate").textContent = "✨ AI 生成正文";
@@ -1887,17 +1965,19 @@
       async function sendReply() {
         if (!State.compose) return;
         const to = ($("rp_to").value || "").trim();
+        const cc = ($("rp_cc").value || "").trim();
         const subject = ($("rp_subject").value || "").trim();
         const body = $("rp_body").value || "";
         if (!to) { toast("收件人不能为空", "error"); return; }
         if (!body.trim()) { toast("正文不能为空", "error"); return; }
-        if (!confirm(`发送到 ${to} ?`)) return;
+        const summary = cc ? `发送到 ${to}\n抄送: ${cc}` : `发送到 ${to} ?`;
+        if (!confirm(summary)) return;
         const btn = $("rp_send");
         btn.disabled = true;
         const oldLabel = btn.textContent;
         btn.textContent = "发送中…";
         try {
-          const payload = { to, subject, body };
+          const payload = { to, cc, subject, body };
           if (State.compose.mode === "reply" && State.compose.originalId) {
             payload.reply_to_inbox_id = State.compose.originalId;
           }
@@ -2045,8 +2125,10 @@
       // for the life of the page; saveDraftNow guards on State.compose and
       // dirty-check so events fired outside a composer session no-op.
       $("rp_to").addEventListener("input", scheduleDraftSave);
+      $("rp_cc").addEventListener("input", scheduleDraftSave);
       $("rp_subject").addEventListener("input", scheduleDraftSave);
       $("rp_body").addEventListener("input", scheduleDraftSave);
+      $("rp_reply_all_btn").onclick = fillReplyAll;
       $("drw_logout").onclick = doLogout;
       $("acct_select").onchange = (e) => switchAccount(e.target.value);
       $("act_reply").onclick = () => {
