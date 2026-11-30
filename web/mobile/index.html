@@ -703,15 +703,27 @@
     </style>
   </head>
   <body>
-    <!-- Top bar: hamburger · title · refresh -->
-    <header class="topbar">
+    <!-- Top bar: hamburger · title · search · refresh. The two header
+         elements are toggled: normal mode (default) OR search mode (while
+         filtering the list). Only one is shown at a time. -->
+    <header class="topbar" id="topbar_normal">
       <button class="icon-btn" id="btn_menu" aria-label="菜单">☰</button>
       <div class="title">
         <div id="title_main">XEmail</div>
         <div class="title-sub" id="title_sub"></div>
       </div>
       <button class="icon-btn" id="btn_back" style="display:none" aria-label="返回">←</button>
+      <button class="icon-btn" id="btn_search" aria-label="搜索">🔍</button>
       <button class="icon-btn" id="btn_refresh" aria-label="刷新">↻</button>
+    </header>
+    <header class="topbar" id="topbar_search" style="display:none">
+      <button class="icon-btn" id="btn_search_exit" aria-label="退出搜索">←</button>
+      <input type="search" id="search_input"
+        placeholder="搜索(主题 / 收发件人 / 正文)"
+        aria-label="搜索关键词"
+        autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
+        style="flex:1;min-width:0;padding:8px 10px;border:1px solid var(--border);border-radius:8px;background:var(--surface);color:var(--text);font-size:15px;font-family:inherit" />
+      <button class="icon-btn" id="btn_search_clear" aria-label="清空" style="display:none">✕</button>
     </header>
 
     <!-- Main scroll region: list view OR reading view (one at a time) -->
@@ -771,7 +783,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-i (intent-history)
+          build 20261130-j (search)
         </div>
       </div>
     </aside>
@@ -996,6 +1008,7 @@
         compose: null,
         replying: null,
         drafts: [],  // cached /api/drafts response, refreshed on drawer open
+        search: "",  // active list filter keyword (lowercased, trimmed)
       };
 
       // Debounce handle for the composer's auto-save loop.
@@ -1123,6 +1136,7 @@
       }
 
       function renderList() {
+        refreshTopbarForList();
         $("title_main").textContent = folderLabel(State.currentFolder);
         const activeLabel = (State.accounts.find((a) => a.id === State.activeAccountId) || {}).label || "";
         $("title_sub").textContent = activeLabel
@@ -1134,12 +1148,17 @@
         $("main_scroll").classList.remove("with-bottombar");
 
         const root = $("view_root");
-        if (State.emails.length === 0) {
-          root.innerHTML = `<div class="list-empty">该文件夹暂无邮件</div>`;
+        const q = (State.search || "").trim().toLowerCase();
+        let items = State.emails;
+        if (q) items = items.filter((e) => matchesSearch(e, q));
+        if (items.length === 0) {
+          root.innerHTML = q
+            ? `<div class="list-empty">没有匹配「${escapeHtml(q)}」的邮件</div>`
+            : `<div class="list-empty">该文件夹暂无邮件</div>`;
           return;
         }
         root.innerHTML = "";
-        for (const e of State.emails) {
+        for (const e of items) {
           const row = document.createElement("div");
           row.className = "mail-row" + (e.read ? "" : " unread");
           row.innerHTML = `
@@ -1183,6 +1202,10 @@
           return;
         }
         State.currentEmail = email;
+        // Detail always uses the normal topbar (search bar hidden) so the
+        // ← / ↻ chrome has its usual spot.
+        $("topbar_search").style.display = "none";
+        $("topbar_normal").style.display = "";
         $("title_main").textContent = email.subject || "(无主题)";
         $("title_sub").textContent = displayFrom(email);
         $("btn_back").style.display = "";
@@ -1285,6 +1308,9 @@
       // ===== Actions =====
       function selectFolder(key) {
         State.currentFolder = key;
+        // Switching folders is a fresh browsing intent — drop any lingering
+        // keyword so the new folder doesn't open already-filtered.
+        State.search = "";
         closeDrawer();
         location.hash = "#/";
         renderDrawerFolders();
@@ -1485,6 +1511,84 @@
           .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
       }
 
+      // ===== List search =====
+      // Pure client-side fulltext filter — mirrors desktop's default
+      // "fulltext" scope (subject + participants + body). body_html isn't
+      // loaded in the list payload, so HTML-only emails can miss on body
+      // hits; that's a known limitation shared with desktop's lazy path.
+      function matchesSearch(item, q) {
+        // Build once; join with newlines so a phrase can't straddle fields.
+        const haystack = [
+          item.subject,
+          item.from_email,
+          item.to_email,
+          item.cc_email,
+          item.from_raw,
+          item.to_raw,
+          item.cc_raw,
+          item.body,
+        ].filter(Boolean).join("\n").toLowerCase();
+        return haystack.includes(q);
+      }
+
+      let _searchDebounce = null;
+      // Pick the right topbar for the current view. List view keeps the
+      // search bar visible whenever a filter is active (so the back-from-
+      // detail path doesn't mysteriously still-filter under a normal
+      // topbar); detail view always uses normal (dedicated ← chrome).
+      function refreshTopbarForList() {
+        if (State.search) {
+          $("topbar_normal").style.display = "none";
+          $("topbar_search").style.display = "";
+          const input = $("search_input");
+          if (document.activeElement !== input) input.value = State.search;
+          $("btn_search_clear").style.display = input.value ? "" : "none";
+        } else {
+          $("topbar_search").style.display = "none";
+          $("topbar_normal").style.display = "";
+        }
+      }
+
+      function openSearchMode() {
+        // Search is a list-only feature. If we're in a reading view, go
+        // back first so the user actually sees results.
+        if (State.currentEmail) goBack();
+        $("topbar_normal").style.display = "none";
+        $("topbar_search").style.display = "";
+        const input = $("search_input");
+        input.value = State.search || "";
+        $("btn_search_clear").style.display = input.value ? "" : "none";
+        setTimeout(() => input.focus(), 50);
+      }
+
+      function closeSearchMode() {
+        $("topbar_search").style.display = "none";
+        $("topbar_normal").style.display = "";
+        if (State.search) {
+          State.search = "";
+          renderList();
+        }
+      }
+
+      function onSearchInput() {
+        const val = $("search_input").value || "";
+        $("btn_search_clear").style.display = val ? "" : "none";
+        if (_searchDebounce) clearTimeout(_searchDebounce);
+        _searchDebounce = setTimeout(() => {
+          State.search = val.trim();
+          renderList();
+        }, 200);
+      }
+
+      function clearSearchInput() {
+        const input = $("search_input");
+        input.value = "";
+        $("btn_search_clear").style.display = "none";
+        State.search = "";
+        renderList();
+        input.focus();
+      }
+
       async function toggleRead() {
         if (!State.currentEmail) return;
         const e = State.currentEmail;
@@ -1554,6 +1658,7 @@
           await apiJson(`/api/accounts/${encodeURIComponent(id)}/activate`, { method: "POST" });
           State.activeAccountId = id;
           State.currentFolder = DEFAULT_FOLDER;
+          State.search = "";
           await loadFolders();
           await loadEmails();
           closeDrawer();
@@ -2249,6 +2354,10 @@
       $("rp_reply_all_btn").onclick = fillReplyAll;
       $("rp_history_btn").onclick = openIntentSheet;
       $("intent_sheet_close").onclick = closeIntentSheet;
+      $("btn_search").onclick = openSearchMode;
+      $("btn_search_exit").onclick = closeSearchMode;
+      $("btn_search_clear").onclick = clearSearchInput;
+      $("search_input").addEventListener("input", onSearchInput);
       $("drw_logout").onclick = doLogout;
       $("acct_select").onchange = (e) => switchAccount(e.target.value);
       $("act_reply").onclick = () => {
@@ -2275,6 +2384,7 @@
           else if ($("imp_sheet").classList.contains("open")) closeImportanceSheet();
           else if ($("view_reply").classList.contains("open")) closeReply();
           else if ($("drawer").classList.contains("open")) closeDrawer();
+          else if ($("topbar_search").style.display !== "none") closeSearchMode();
           else if (State.currentEmail) goBack();
         }
       });
