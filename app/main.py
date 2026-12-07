@@ -193,6 +193,7 @@ from app.storage import (
     get_user_by_username,
     has_any_user,
     list_accounts,
+    backfill_forwarded_flags,
     list_attachments_meta,
     list_contacts_for_account,
     list_drafts_for_account,
@@ -3621,6 +3622,14 @@ def _auto_receive_loop() -> None:
 
 @app.on_event("startup")
 def _start_auto_receive_scheduler() -> None:
+    try:
+        n = backfill_forwarded_flags()
+        if n:
+            import logging as _logging
+            _logging.getLogger(__name__).info("backfilled forwarded flag on %d emails", n)
+    except Exception as exc:  # noqa: BLE001
+        import logging as _logging
+        _logging.getLogger(__name__).warning("forwarded backfill failed: %s", exc)
     threading.Thread(
         target=_auto_receive_loop, name="auto-receive", daemon=True
     ).start()

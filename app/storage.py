@@ -791,6 +791,54 @@ def _get_setting(conn: sqlite3.Connection, key: str, default: Any = None) -> Any
         return default
 
 
+_FWD_BACKFILL_KEY = "migration_forwarded_backfill_v1"
+_FWD_QUOTE_MARK = "-------- 转发邮件 --------"
+
+
+def backfill_forwarded_flags() -> int:
+    """One-time: mark inbox emails as `forwarded` when a sent record quotes
+    them in its 转发邮件 block. Forwards made before the flag existed
+    otherwise never get the 已转发 tag. Matches on (account, 时间, 主题)
+    from the quote; ambiguous or unmatched quotes are skipped."""
+    import re
+    conn = _get_conn()
+    if _get_setting(conn, _FWD_BACKFILL_KEY):
+        return 0
+    time_re = re.compile(r"^时间: (.+)$", re.M)
+    subj_re = re.compile(r"^主题: (.*)$", re.M)
+    updates: Dict[str, Dict[str, Any]] = {}
+    for acc, data in conn.execute("SELECT account_id, data_json FROM sent"):
+        body = (json.loads(data).get("body") or "")
+        if _FWD_QUOTE_MARK not in body:
+            continue
+        block = body.split(_FWD_QUOTE_MARK, 1)[1]
+        t = time_re.search(block)
+        if not t:
+            continue
+        rows = conn.execute(
+            "SELECT id, subject, data_json FROM emails "
+            "WHERE account_id = ? AND received_at = ?",
+            (acc, t.group(1).strip()),
+        ).fetchall()
+        s = subj_re.search(block)
+        if s:
+            rows = [r for r in rows if (r[1] or "") == s.group(1).strip()] or rows
+        if len(rows) != 1:
+            continue
+        rec = updates.get(rows[0][0]) or json.loads(rows[0][2])
+        if not rec.get("forwarded"):
+            rec["forwarded"] = True
+            updates[rows[0][0]] = rec
+    with _write_txn() as wconn:
+        for eid, rec in updates.items():
+            wconn.execute(
+                "UPDATE emails SET data_json = ? WHERE id = ?",
+                (json.dumps(rec, ensure_ascii=False), eid),
+            )
+        _set_setting(wconn, _FWD_BACKFILL_KEY, True)
+    return len(updates)
+
+
 # ── Row-write helpers (shared between migration + public API) ───────────
 
 def _insert_email_row(conn: sqlite3.Connection, e: Dict[str, Any]) -> None:
