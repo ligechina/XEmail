@@ -5151,7 +5151,32 @@
         // Admin-only entry points live on the Settings page now
         // (see web/settings.html), not in the topbar.
         applyDebugVisibility();
+        ensureDesktopMirrorPaired().catch(() => {});
         return true;
+      }
+
+      // Desktop app in remote-first mode: this page is the SERVER's UI
+      // running inside the desktop shell, which keeps a local read-only
+      // mirror for offline use. Hand the shell a sync token for the
+      // logged-in user (once per user / after a re-install).
+      function shellApi(name) {
+        const api = window.pywebview && window.pywebview.api;
+        return api && typeof api[name] === "function" ? api : null;
+      }
+      async function ensureDesktopMirrorPaired() {
+        if (!(await waitForPywebviewApi(3000))) return;
+        const shell = shellApi("get_shell_info");
+        if (!shell || !CURRENT_USER) return;
+        const info = await shell.get_shell_info();
+        if (!info || info.mode !== "mirror" || info.page !== "remote") return;
+        if (info.paired_user_id === CURRENT_USER.id) return;
+        const res = await api("/api/sync/device-token", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ label: "XEmail 桌面端" }),
+        });
+        await shell.mirror_pair(res.token, res.user_id, res.username || "");
+        setStatus("已开启本地离线副本：邮件和附件将在后台同步到本机", "success");
       }
 
       async function loadBuildVersion() {
@@ -7507,6 +7532,14 @@
         // (images, PDF, text, ...) or download it (anything else). This is
         // what a browser user naturally expects from a tap on a file name.
         const url = `/api/attachments/${encodeURIComponent(recordId)}/${encodeURIComponent(filename)}`;
+        // Remote-first desktop shell: the shell opens its local mirror copy
+        // (fetching it from the server first if it hasn't synced yet).
+        if ((await waitForPywebviewApi()) && shellApi("shell_open_attachment")) {
+          const r = await window.pywebview.api.shell_open_attachment(recordId, filename);
+          if (r && r.ok) return;
+          alert(`打开附件失败：${(r && r.error) || "未知错误"}`);
+          return;
+        }
         // Only try the system-app path when pywebview is around — avoids
         // a guaranteed 403 round-trip on every remote click.
         if (await waitForPywebviewApi()) {
@@ -7691,6 +7724,10 @@
 
       async function revealFolder(folder) {
         if (!folder) return;
+        if (shellApi("shell_reveal_path")) {
+          try { await window.pywebview.api.shell_reveal_path(folder); } catch {}
+          return;
+        }
         try {
           await fetch("/api/system/reveal-path", {
             method: "POST",
@@ -7706,6 +7743,25 @@
         // Clear any lingering success popup from a previous download so the
         // folder picker doesn't open on top of stale "下载完成" chrome.
         closeDownloadToast();
+        if ((await waitForPywebviewApi()) && shellApi("shell_save_attachments_batch")) {
+          let r;
+          try {
+            r = await window.pywebview.api.shell_save_attachments_batch(items);
+          } catch (err) {
+            showDownloadToast({ title: "下载失败", body: (err && err.message) || String(err) });
+            return;
+          }
+          if (!r || r.cancelled) return;
+          if (!r.ok) { showDownloadToast({ title: "下载失败", body: r.error || "未知错误" }); return; }
+          const nErr = (r.errors || []).length;
+          showDownloadToast({
+            title: nErr === 0 ? "下载完成" : `下载完成（${nErr} 个失败）`,
+            body: `已保存 ${r.count || 0} 个附件到 ${r.folder}`,
+            errors: r.errors || [],
+            folder: r.folder,
+          });
+          return;
+        }
         const folder = await pickSaveFolder();
         if (!folder) return; // user cancelled
         let resp;
@@ -7802,6 +7858,23 @@
         // user picks location — the classic desktop "download one file"
         // UX). Falls back to batch-to-folder for older desktop installs
         // or plain browsers.
+        if ((await waitForPywebviewApi()) && shellApi("shell_save_attachment_as")) {
+          let r;
+          try {
+            r = await window.pywebview.api.shell_save_attachment_as(recordId, filename);
+          } catch (err) {
+            showDownloadToast({ title: "下载失败", body: (err && err.message) || String(err) });
+            return;
+          }
+          if (!r || r.cancelled) return;
+          if (!r.ok) { showDownloadToast({ title: "下载失败", body: r.error || "未知错误" }); return; }
+          showDownloadToast({
+            title: "下载完成",
+            body: `已保存：${r.saved}`,
+            folder: r.saved ? r.saved.replace(/[\\/][^\\/]*$/, "") : null,
+          });
+          return;
+        }
         if (await waitForPywebviewApi()) {
           if (isPywebviewSaveAsAvailable()) {
             let path;
@@ -15008,6 +15081,12 @@
       }
       async function checkLlmApiKey() {
         try {
+          // Desktop offline mirror: no LLM features run locally, so the
+          // key reminder is irrelevant there.
+          if (/^(127\.0\.0\.1|localhost)$/.test(location.hostname)) {
+            const ms = await fetch("/api/mirror/status").then((r) => r.json()).catch(() => ({}));
+            if (ms && ms.mirror) return;
+          }
           const res = await fetch("/api/llm-config", {
             credentials: "same-origin",
           });

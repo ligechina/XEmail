@@ -25,3 +25,6 @@ data/*
 !data/config.example.json
 data/attachments/*
 !data/attachments/.gitkeep
+
+# Build-time desktop server URL (written by package_installers.sh)
+desktop/default_server_url.txt

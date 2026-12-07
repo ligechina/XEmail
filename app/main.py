@@ -10,6 +10,7 @@
 
 import json
 import mimetypes
+import hmac
 import os
 import queue
 import re
@@ -27,6 +28,7 @@ from fastapi import (
     Depends,
     FastAPI,
     File,
+    Header,
     HTTPException,
     Query,
     Request,
@@ -36,9 +38,10 @@ from fastapi import (
 )
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from app import sync as xsync
 from app.models import (
     Account,
     AccountCreate,
@@ -359,6 +362,36 @@ async def attach_security_headers(request: Request, call_next):
     except Exception:
         pass
     return response
+
+# ── Desktop offline mirror: read-only ──
+# With XEMAIL_MIRROR_MODE=1 this backend is the desktop app's offline copy
+# of the server. Its data is overwritten by the sync agent, so any local
+# write would be lost (and conflicts resolve to the server anyway): refuse
+# every mutating API call except the few local-only conveniences below.
+_MIRROR_WRITE_ALLOW_EXACT = frozenset({
+    "/api/auth/logout",
+    "/api/mirror/sync-now",
+    "/api/attachments/save-batch",
+    "/api/system/reveal-path",
+})
+
+
+@app.middleware("http")
+async def mirror_read_only(request: Request, call_next):
+    if xsync.MIRROR_MODE and request.method not in ("GET", "HEAD", "OPTIONS"):
+        path = request.url.path
+        allowed = (
+            path in _MIRROR_WRITE_ALLOW_EXACT
+            or (path.startswith("/api/attachments/")
+                and (path.endswith("/open") or path.endswith("/save-as")))
+        )
+        if path.startswith("/api/") and not allowed:
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "离线只读模式：该操作需要联网后在在线模式下进行。"},
+            )
+    return await call_next(request)
+
 
 # Endpoints that own the session cookie themselves — login/setup/register
 # set a fresh cookie, logout deletes it. The sliding-TTL middleware skips
@@ -3622,6 +3655,17 @@ def _auto_receive_loop() -> None:
 
 @app.on_event("startup")
 def _start_auto_receive_scheduler() -> None:
+    if xsync.MIRROR_MODE:
+        # Desktop offline mirror: the server receives, classifies and
+        # forwards. Running any of that here would double-fetch and
+        # double-forward, so only the sync agent runs.
+        xsync.MIRROR_AGENT.start()
+        return
+    try:
+        xsync.ensure_sync_log()
+    except Exception as exc:  # noqa: BLE001
+        import logging as _logging
+        _logging.getLogger(__name__).warning("sync_log setup failed: %s", exc)
     try:
         n = backfill_forwarded_flags()
         if n:
@@ -5147,6 +5191,103 @@ def _resolve_attachment_path(record_id: str, filename: str, user: User) -> Path:
     if not path.exists() or not path.is_file():
         raise HTTPException(status_code=404, detail="附件不存在。")
     return path
+
+
+# ── Desktop mirror sync (server side) ──
+
+class DeviceTokenRequest(BaseModel):
+    label: str = ""
+
+
+@app.post("/api/sync/device-token")
+def create_sync_device_token(
+    payload: DeviceTokenRequest, user: User = Depends(current_user)
+) -> Dict[str, str]:
+    """Issue a read-only sync token for the desktop app of the logged-in
+    user. Only the /api/sync/* endpoints accept it."""
+    if xsync.MIRROR_MODE:
+        raise HTTPException(status_code=400, detail="镜像端不能签发令牌。")
+    token = xsync.create_device_token(user.id, payload.label)
+    return {"token": token, "user_id": user.id, "username": user.username}
+
+
+def _device_token_user(authorization: Optional[str] = Header(default=None)) -> User:
+    raw = (authorization or "").strip()
+    if raw.lower().startswith("bearer "):
+        raw = raw[7:].strip()
+    uid = xsync.user_for_device_token(raw)
+    rec = get_user(uid) if uid else None
+    if not rec:
+        raise HTTPException(status_code=401, detail="设备令牌无效或已撤销。")
+    return User(
+        id=rec["id"],
+        username=rec.get("username", ""),
+        role=rec.get("role", "normal"),
+        active_account_id=rec.get("active_account_id"),
+        created_at=rec.get("created_at", ""),
+    )
+
+
+@app.get("/api/sync/changes")
+def sync_changes(
+    since: int = Query(default=0, ge=0),
+    limit: int = Query(default=300, ge=1, le=1000),
+    user: User = Depends(_device_token_user),
+) -> Dict[str, Any]:
+    return xsync.changes_since(user.id, since, limit)
+
+
+@app.get("/api/sync/attachment/{record_id}/{filename}")
+def sync_attachment(
+    record_id: str, filename: str, user: User = Depends(_device_token_user)
+) -> FileResponse:
+    path = _resolve_attachment_path(record_id, filename, user)
+    return FileResponse(path, media_type="application/octet-stream")
+
+
+# ── Desktop mirror (local side) ──
+
+@app.get("/api/mirror/status")
+def mirror_status() -> Dict[str, Any]:
+    if not xsync.MIRROR_MODE:
+        return {"mirror": False}
+    cfg = xsync.read_mirror_config()
+    return {
+        "mirror": True,
+        "server_url": cfg.get("server_url", ""),
+        "username": cfg.get("username", ""),
+        **xsync.MIRROR_AGENT.state,
+    }
+
+
+@app.post("/api/mirror/sync-now")
+def mirror_sync_now(request: Request) -> Dict[str, bool]:
+    if not xsync.MIRROR_MODE or not _is_local_client(request):
+        raise HTTPException(status_code=404, detail="Not found")
+    xsync.MIRROR_AGENT.kick()
+    return {"ok": True}
+
+
+@app.get("/mirror/enter")
+def mirror_enter(request: Request, k: str = Query(default="")) -> Response:
+    """Desktop shell → offline mirror UI without a password: the shell
+    passes a per-launch secret it gave this backend via env."""
+    secret = os.environ.get("XEMAIL_SHELL_SECRET", "")
+    if not (xsync.MIRROR_MODE and secret and _is_local_client(request)
+            and hmac.compare_digest(k, secret)):
+        raise HTTPException(status_code=404, detail="Not found")
+    uid = (xsync.read_mirror_config() or {}).get("user_id")
+    if not uid or not get_user(uid):
+        return Response(
+            "<meta charset=utf-8><body style='font:15px -apple-system,sans-serif;padding:40px'>"
+            "<h3>离线数据尚未同步</h3><p>请在联网状态下打开 XEmail 并登录服务器一次，"
+            "本地离线副本会自动建立。</p></body>",
+            media_type="text/html",
+        )
+    resp = RedirectResponse(url="/", status_code=303)
+    _set_session_cookie(resp, uid)
+    _set_ui_pref_cookie(resp, "desktop")
+    return resp
 
 
 @app.get("/api/attachments/{record_id}/{filename}")

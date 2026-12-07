@@ -1429,7 +1429,17 @@ class JsApi:
         return str(target)
 
 
+try:
+    from desktop import mirror_shell as _mirror_shell
+except ImportError:  # pragma: no cover - when run as a loose script
+    import mirror_shell as _mirror_shell  # type: ignore
+
+_SHELL: "Optional[_mirror_shell.MirrorShell]" = None
+_mirror_shell.install_js_api_methods(JsApi, lambda: _SHELL)
+
+
 def run() -> None:
+    global _SHELL
     try:
         import webview  # type: ignore
     except ImportError as exc:
@@ -1442,6 +1452,17 @@ def run() -> None:
     _maybe_migrate_legacy_data(backend_data_dir)
     backend_env = dict(os.environ)
     backend_env["XEMAIL_DATA_DIR"] = str(backend_data_dir)
+    # Remote-first mode: show the server UI, keep a read-only local mirror
+    # (in <data_dir>/mirror) for offline reading. The pre-mirror local DB
+    # in <data_dir> is left untouched as a backup.
+    server_url = _mirror_shell.resolve_server_url(_load_launcher_config())
+    if server_url:
+        _SHELL = _mirror_shell.MirrorShell(
+            server_url=server_url,
+            legacy_data_dir=backend_data_dir,
+            local_base_url=base_url,
+        )
+        backend_env = _SHELL.backend_env(backend_env)
 
     lock = InstanceLock(LOCK_FILE)
     tray = TrayController(enabled=_resolve_enable_tray_for_data_dir(backend_data_dir))
@@ -1462,15 +1483,20 @@ def run() -> None:
         backend = _start_backend(base_url, env=backend_env)
         try:
             js_api = JsApi()
+            start_url = _SHELL.initial_url() if _SHELL else f"{base_url}/login"
             window = webview.create_window(
                 title="XEmail",
-                url=f"{base_url}/login",
+                url=start_url,
                 min_size=(1360, 820),
                 width=1560,
                 height=980,
                 js_api=js_api,
             )
             js_api.set_window(window)
+            if _SHELL is not None:
+                _SHELL.window = window
+                window.events.loaded += lambda: _SHELL.on_loaded()
+                _SHELL.start_monitor()
             def _on_window_loaded():
                 if sys.platform == "darwin":
                     try:

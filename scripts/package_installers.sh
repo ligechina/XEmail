@@ -51,6 +51,11 @@ rsync -a --delete \
   --exclude "._*" \
   "$ROOT_DIR/" "$MAC_RES_DIR/app/"
 printf '%s\n' "$STAMP" > "$MAC_RES_DIR/app/VERSION"
+# Remote-first desktop mode: the server URL is a build-time input
+# (XEMAIL_DEFAULT_SERVER_URL), never committed. Unset → standalone mode.
+if [ -n "${XEMAIL_DEFAULT_SERVER_URL:-}" ]; then
+  printf '%s\n' "$XEMAIL_DEFAULT_SERVER_URL" > "$MAC_RES_DIR/app/desktop/default_server_url.txt"
+fi
 
 echo "==> [2/8] 构建 macOS App 内置 Python 运行时"
 python3 -m venv "$MAC_RES_DIR/runtime"
@@ -171,6 +176,9 @@ rsync -a --delete \
   --exclude "._*" \
   "$ROOT_DIR/" "$WIN_ROOT/"
 printf '%s\n' "$STAMP" > "$WIN_ROOT/VERSION"
+if [ -n "${XEMAIL_DEFAULT_SERVER_URL:-}" ]; then
+  printf '%s\n' "$XEMAIL_DEFAULT_SERVER_URL" > "$WIN_ROOT/desktop/default_server_url.txt"
+fi
 
 cat > "$WIN_ROOT/install_windows.bat" <<'EOF'
 @echo off
