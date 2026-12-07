@@ -923,7 +923,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261207-d (附件面板防闪退)
+          build 20261207-e (附件面板防闪退2)
         </div>
       </div>
     </aside>
@@ -1706,9 +1706,66 @@
       function attSheetJustOpened() {
         return Date.now() - _attSheetOpenedAt < ATT_SHEET_GUARD_MS;
       }
+      // Stricter check: a click may only act on the sheet if the user
+      // actually put a finger down on that same element *after* the sheet
+      // opened. Synthesized / replayed clicks have no matching press.
+      let _lastPress = { el: null, t: 0 };
+      function _recordPress(ev) {
+        _lastPress = { el: ev.target, t: Date.now() };
+        AttDbg.log("press", ev);
+      }
+      document.addEventListener("pointerdown", _recordPress, true);
+      document.addEventListener("touchstart", _recordPress, { capture: true, passive: true });
+      function attPressedOn(el) {
+        return !!(_lastPress.el && el.contains(_lastPress.el) && _lastPress.t >= _attSheetOpenedAt);
+      }
+
+      // On-screen trace for diagnosing the sheet on a real phone. Enable by
+      // opening /m?attdbg=1 (sticky via localStorage); /m?attdbg=0 turns off.
+      const AttDbg = (() => {
+        let on = false;
+        try {
+          const q = new URLSearchParams(location.search).get("attdbg");
+          if (q === "1") localStorage.setItem("xemail_attdbg", "1");
+          if (q === "0") localStorage.removeItem("xemail_attdbg");
+          on = localStorage.getItem("xemail_attdbg") === "1";
+        } catch (_) {}
+        const lines = [];
+        let box = null;
+        const t0 = Date.now();
+        function desc(ev) {
+          if (!ev) return "";
+          const tg = ev.target;
+          const id = tg && (tg.id || (tg.className && String(tg.className).slice(0, 20)) || tg.tagName);
+          return `${ev.type}${ev.isTrusted ? "" : "(synthetic)"}@${id || "?"}`;
+        }
+        function log(what, ev) {
+          if (!on) return;
+          const sheetOpen = $("att_sheet") && $("att_sheet").classList.contains("open");
+          const since = _attSheetOpenedAt ? Date.now() - _attSheetOpenedAt : -1;
+          lines.push(`${((Date.now() - t0) / 1000).toFixed(2)} ${what} ${desc(ev)} open=${sheetOpen ? 1 : 0} +${since}ms`);
+          while (lines.length > 40) lines.shift();
+          if (!box) {
+            box = document.createElement("pre");
+            box.style.cssText = "position:fixed;top:0;left:0;right:0;max-height:38vh;overflow:auto;z-index:9999;margin:0;padding:4px 6px;font:10px/1.3 monospace;background:rgba(0,0,0,.8);color:#7f7;pointer-events:none;white-space:pre-wrap";
+            document.body.appendChild(box);
+          }
+          box.textContent = lines.slice().reverse().join("\n");
+        }
+        if (on) {
+          for (const t of ["visibilitychange", "pageshow", "pagehide", "focus", "blur"]) {
+            window.addEventListener(t, (e) => log("win", e), true);
+          }
+          document.addEventListener("click", (e) => log("click", e), true);
+          const sh = $("att_sheet");  // markup precedes this script
+          if (sh) new MutationObserver(() => log("class=" + sh.className)).observe(sh, { attributes: true, attributeFilter: ["class"] });
+        }
+        return { log, get on() { return on; } };
+      })();
 
       function openAttachmentSheet(recordId, att) {
         _attSheetOpenedAt = Date.now();
+        AttDbg.log("OPEN");
         // Drop any focus left on a sheet button from the previous use so
         // the browser doesn't route a stray activation to it.
         if (document.activeElement && document.activeElement.blur) {
@@ -1743,7 +1800,8 @@
         $("att_sheet").setAttribute("aria-hidden", "false");
       }
 
-      function closeAttachmentSheet() {
+      function closeAttachmentSheet(why) {
+        AttDbg.log("CLOSE:" + (typeof why === "string" ? why : "?"), why && why.type ? why : null);
         $("att_sheet").classList.remove("open");
         $("att_sheet").setAttribute("aria-hidden", "true");
         if (!$("drawer").classList.contains("open")) {
@@ -3255,10 +3313,15 @@
       $("btn_menu").onclick = openDrawer;
       // The scrim is shared between drawer and importance sheet — close
       // whichever is open.
-      $("scrim").onclick = () => {
+      $("scrim").onclick = (ev) => {
         if ($("att_sheet").classList.contains("open")) {
-          if (attSheetJustOpened()) return;  // ghost click from the opening tap
-          closeAttachmentSheet();
+          // Ignore ghost / replayed clicks: need a real press on the scrim
+          // after the sheet opened, and not in the first instant.
+          if (attSheetJustOpened() || !attPressedOn($("scrim"))) {
+            AttDbg.log("scrim-ignored", ev);
+            return;
+          }
+          closeAttachmentSheet("scrim");
         }
         if (ContactsPicker.isOpen()) ContactsPicker.close();
         if ($("intent_sheet").classList.contains("open")) closeIntentSheet();
@@ -3322,15 +3385,21 @@
       $("rp_generate").onclick = generateReply;
       // Sheet buttons ignore taps in the guard window right after opening
       // (same ghost-click problem as the scrim).
-      const attGuarded = (fn) => (ev) => { if (attSheetJustOpened()) return; return fn(ev); };
+      const attGuarded = (fn) => (ev) => {
+        if (attSheetJustOpened() || !attPressedOn(ev.currentTarget)) {
+          AttDbg.log("btn-ignored", ev);
+          return;
+        }
+        return fn(ev);
+      };
       $("att_sheet_open").onclick = attGuarded(attachmentOpenInline);
       $("att_sheet_share").onclick = attGuarded(attachmentShare);
       $("att_sheet_download").onclick = attGuarded(attachmentForceDownload);
-      $("att_sheet_cancel").onclick = attGuarded(closeAttachmentSheet);
+      $("att_sheet_cancel").onclick = attGuarded(() => closeAttachmentSheet("cancel"));
       // Restored from bfcache (back from the attachment tab): make sure no
       // half-open overlay state survives.
       window.addEventListener("pageshow", (ev) => {
-        if (ev.persisted && $("att_sheet").classList.contains("open")) closeAttachmentSheet();
+        if (ev.persisted && $("att_sheet").classList.contains("open")) closeAttachmentSheet("pageshow");
       });
       window.addEventListener("hashchange", router);
 
@@ -3338,7 +3407,7 @@
       // Mostly for dev testing in desktop devtools.
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
-          if ($("att_sheet").classList.contains("open")) closeAttachmentSheet();
+          if ($("att_sheet").classList.contains("open")) closeAttachmentSheet("escape");
           else if (ContactsPicker.isOpen()) ContactsPicker.close();
           else if ($("intent_sheet").classList.contains("open")) closeIntentSheet();
           else if ($("imp_sheet").classList.contains("open")) closeImportanceSheet();
