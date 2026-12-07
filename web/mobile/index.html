@@ -895,7 +895,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261207-a (已发送/已转发/自动收信)
+          build 20261207-b (后台发送/回复即已处理)
         </div>
       </div>
     </aside>
@@ -1087,7 +1087,7 @@
 
       // Toast with timed auto-hide. kind ∈ {"info", "success", "error"}.
       let _toastTimer = null;
-      function toast(msg, kind = "info") {
+      function toast(msg, kind = "info", ms = 2200) {
         const el = $("toast");
         el.textContent = msg;
         el.classList.remove("error", "success");
@@ -1095,7 +1095,7 @@
         if (kind === "success") el.classList.add("success");
         el.classList.add("show");
         clearTimeout(_toastTimer);
-        _toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
+        _toastTimer = setTimeout(() => el.classList.remove("show"), ms);
       }
 
       // Wrapped fetch that redirects to /login on 401 (session expired).
@@ -2855,15 +2855,23 @@
         if (!body.trim()) { toast("正文不能为空", "error"); return; }
         const summary = cc ? `发送到 ${to}\n抄送: ${cc}` : `发送到 ${to} ?`;
         if (!confirm(summary)) return;
-        const btn = $("rp_send");
-        btn.disabled = true;
-        const oldLabel = btn.textContent;
-        btn.textContent = "发送中…";
+        // Background send: snapshot everything, close the composer right
+        // away and let the request finish on its own. On failure the
+        // content is saved to 草稿箱 so nothing typed is lost.
+        const c = State.compose;
+        const mode = c.mode;
+        const originalId = c.originalId || null;
+        const draftId = c.draftId || null;
+        const payload = { to, cc, subject, body };
+        if (mode === "reply" && originalId) payload.reply_to_inbox_id = originalId;
+        // Mark composer clean so closeReply doesn't save a draft we would
+        // immediately delete on success.
+        c.initial = snapshotComposerInitial();
+        if (_draftSaveTimer) { clearTimeout(_draftSaveTimer); _draftSaveTimer = null; }
+        closeReply();
+        toast("正在后台发送…", "info");
+        _bgSends++;
         try {
-          const payload = { to, cc, subject, body };
-          if (State.compose.mode === "reply" && State.compose.originalId) {
-            payload.reply_to_inbox_id = State.compose.originalId;
-          }
           await apiJson("/api/send", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -2871,36 +2879,49 @@
           });
           toast("发送成功,已存入「已发送」", "success");
           State.sent = null;
-          // Successful send supersedes the draft — throw it away.
-          if (State.compose && State.compose.draftId) {
+          if (draftId) {
             try {
-              await apiJson(`/api/drafts/${encodeURIComponent(State.compose.draftId)}`, {
-                method: "DELETE",
-              });
+              await apiJson(`/api/drafts/${encodeURIComponent(draftId)}`, { method: "DELETE" });
             } catch (_) { /* non-fatal — a stale draft is cosmetic */ }
-            State.compose.draftId = null;
+            State.drafts = null;
           }
-          if (
-            State.compose.mode === "reply" &&
-            State.currentEmail &&
-            State.currentEmail.id === State.compose.originalId
-          ) {
-            State.currentEmail.replied = true;
+          if (mode === "reply" && originalId) {
+            const orig = (State.allEmails || []).find((e) => e.id === originalId)
+              || (State.currentEmail && State.currentEmail.id === originalId ? State.currentEmail : null);
+            // Server flips 重要 mail to 已处理 on reply; mirror it locally.
+            const patch = { replied: true };
+            if (orig && orig.important) patch.handled = true;
+            if (State.currentEmail && State.currentEmail.id === originalId) {
+              Object.assign(State.currentEmail, patch);
+            }
+            patchEmailInAll(originalId, patch);
+            // Refresh list + drawer counts (the mail may have just left 重要).
+            loadEmails({ quiet: true }).catch(() => {});
           }
-          if (State.compose.mode === "reply" && State.compose.originalId) {
-            patchEmailInAll(State.compose.originalId, { replied: true });
-          }
-          // Mark composer clean so closeReply's flush doesn't resurrect
-          // the just-deleted draft.
-          if (State.compose) State.compose.initial = snapshotComposerInitial();
-          if (_draftSaveTimer) { clearTimeout(_draftSaveTimer); _draftSaveTimer = null; }
-          closeReply();
         } catch (err) {
-          toast("发送失败:" + err.message, "error");
-          btn.disabled = false;
-          btn.textContent = oldLabel;
+          let saved = false;
+          try {
+            const d = await apiJson("/api/drafts", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(draftId ? { id: draftId, to, cc, subject, body } : { to, cc, subject, body }),
+            });
+            saved = !!(d && d.id);
+            State.drafts = null;
+          } catch (_) {}
+          toast(
+            "发送失败:" + err.message + (saved ? "(内容已存入草稿箱)" : ""),
+            "error",
+            6000,
+          );
+        } finally {
+          _bgSends--;
         }
       }
+      let _bgSends = 0;
+      window.addEventListener("beforeunload", (ev) => {
+        if (_bgSends > 0) { ev.preventDefault(); ev.returnValue = ""; }
+      });
 
       // ===== Pull-to-refresh =====
       // Light touch: only arm when the main scroll is at the very top.

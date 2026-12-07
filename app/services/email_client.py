@@ -18,6 +18,7 @@ import ssl
 import time
 import traceback
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email import policy
 from email.header import decode_header, make_header
@@ -276,6 +277,7 @@ def send_email(
     attachments: List[Dict] = None,
     cc: str = "",
     bcc: str = "",
+    smtp: Any = None,
 ) -> bytes:
     """Build the message, send it over SMTP, and return the raw RFC822 bytes
     (useful for IMAP APPEND to a Sent folder).
@@ -321,29 +323,59 @@ def send_email(
             rcpt_seen.add(key)
             rcpts.append(addr)
 
-    if settings.get("smtp_use_ssl", True):
-        context = ssl.create_default_context()
-        with smtplib.SMTP_SSL(
-            settings["smtp_host"], settings["smtp_port"], context=context
-        ) as server:
-            server.login(settings["sender_email"], settings["sender_password"])
-            server.send_message(
-                msg,
-                from_addr=settings["sender_email"],
-                to_addrs=rcpts or None,
-            )
+    if smtp is not None:
+        # Caller-owned connection (independent mode sends N messages over
+        # one login instead of N full TLS handshakes + logins).
+        smtp.send_message(
+            msg,
+            from_addr=settings["sender_email"],
+            to_addrs=rcpts or None,
+        )
         return bytes(msg)
 
-    with smtplib.SMTP(settings["smtp_host"], settings["smtp_port"]) as server:
-        if settings.get("smtp_use_starttls", False):
-            server.starttls(context=ssl.create_default_context())
-        server.login(settings["sender_email"], settings["sender_password"])
+    with smtp_session(settings) as server:
         server.send_message(
             msg,
             from_addr=settings["sender_email"],
             to_addrs=rcpts or None,
         )
     return bytes(msg)
+
+
+# Without a timeout a stalled SMTP server leaves the send request hanging
+# indefinitely; 60s is generous for a large attachment upload.
+SMTP_TIMEOUT_S = 60
+
+
+@contextmanager
+def smtp_session(settings: Dict):
+    """Open, authenticate and yield an SMTP connection; always closed."""
+    if settings.get("smtp_use_ssl", True):
+        server = smtplib.SMTP_SSL(
+            settings["smtp_host"],
+            settings["smtp_port"],
+            context=ssl.create_default_context(),
+            timeout=SMTP_TIMEOUT_S,
+        )
+    else:
+        server = smtplib.SMTP(
+            settings["smtp_host"], settings["smtp_port"], timeout=SMTP_TIMEOUT_S
+        )
+    try:
+        if not settings.get("smtp_use_ssl", True) and settings.get(
+            "smtp_use_starttls", False
+        ):
+            server.starttls(context=ssl.create_default_context())
+        server.login(settings["sender_email"], settings["sender_password"])
+        yield server
+    finally:
+        try:
+            server.quit()
+        except Exception:  # noqa: BLE001
+            try:
+                server.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def receive_emails(

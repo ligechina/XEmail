@@ -4877,23 +4877,35 @@ def send_mail(
                     indep_targets.append(addr)
         if not indep_targets:
             raise HTTPException(status_code=400, detail="收件人不能为空。")
-        for addr in indep_targets:
-            try:
-                one_raw = send_email(
-                    settings,
-                    addr,
-                    payload.subject,
-                    payload.body,
-                    attachments=send_attachments,
-                    cc="",
-                    bcc="",
-                )
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=500,
-                    detail=_humanize_email_error(f"发送邮件到 {addr}", exc),
-                ) from exc
-            independent_raws.append(one_raw)
+        # One SMTP login for the whole batch — a fresh TLS handshake +
+        # AUTH per recipient made multi-recipient sends crawl.
+        from app.services.email_client import smtp_session
+        try:
+            with smtp_session(settings) as smtp_conn:
+                for addr in indep_targets:
+                    try:
+                        one_raw = send_email(
+                            settings,
+                            addr,
+                            payload.subject,
+                            payload.body,
+                            attachments=send_attachments,
+                            cc="",
+                            bcc="",
+                            smtp=smtp_conn,
+                        )
+                    except Exception as exc:
+                        raise HTTPException(
+                            status_code=500,
+                            detail=_humanize_email_error(f"发送邮件到 {addr}", exc),
+                        ) from exc
+                    independent_raws.append(one_raw)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(
+                status_code=500, detail=_humanize_email_error("发送邮件", exc)
+            ) from exc
         # For the "mirror to server Sent folder" step below, pick the
         # first raw as a representative — IMAP APPEND N times would be
         # a lot of round-trips for the same body content.
@@ -4962,16 +4974,23 @@ def send_mail(
     if payload.draft_id:
         storage_delete_draft(payload.draft_id)
 
+    # Replying to / forwarding a 重要 mail counts as dealing with it:
+    # flip it to 已处理 so it leaves the active 重要 list (it stays
+    # important=True and shows under 曾经重要, same as a manual click).
     if payload.reply_to_inbox_id:
         parent_email = get_email(payload.reply_to_inbox_id)
         if parent_email is not None:
             parent_email["replied"] = True
+            if parent_email.get("important"):
+                parent_email["handled"] = True
             upsert_email(parent_email)
 
     if payload.forward_of_inbox_id:
         fwd_parent = get_email(payload.forward_of_inbox_id)
         if fwd_parent is not None and fwd_parent.get("account_id") == active_id:
             fwd_parent["forwarded"] = True
+            if fwd_parent.get("important"):
+                fwd_parent["handled"] = True
             upsert_email(fwd_parent)
 
     return SendResult(status="ok", detail="邮件发送成功")

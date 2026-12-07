@@ -258,6 +258,15 @@
         flex: 1;
         min-width: 0;
       }
+      /* 待补全 recipient suggestion: ghost text only, Tab to accept. */
+      .recipient-input-row input.has-suggest {
+        border-style: dashed;
+      }
+      .recipient-input-row input.has-suggest::placeholder {
+        color: var(--text-muted, #8a8f98);
+        opacity: 0.75;
+        font-style: italic;
+      }
       .btn-contacts-pick {
         padding: 7px 10px;
         font-size: 15px;
@@ -12262,9 +12271,15 @@
         const remembered = _readLastRecipients("forward");
         openCompose({
           mode: "forward",
-          to: remembered.to || "",
-          cc: remembered.cc || "",
-          bcc: remembered.bcc || "",
+          // Remembered recipients are only SUGGESTIONS (ghost text);
+          // the user must press Tab to accept them — auto-filling real
+          // addresses led to mails going to the wrong person.
+          to: "",
+          cc: "",
+          bcc: "",
+          suggestTo: remembered.to || "",
+          suggestCc: remembered.cc || "",
+          suggestBcc: remembered.bcc || "",
           subject,
           body: "\n\n" + buildForwardQuote(item),
           originalId: item.id,
@@ -12918,6 +12933,62 @@
         } catch (_) { return ""; }
       }
 
+      // Recipient suggestions ("待补全" ghost text). A remembered address
+      // is shown as placeholder-style ghost text in an EMPTY field; it is
+      // never part of the value (so it can't be sent by accident). Tab
+      // in that empty field accepts it; typing anything dismisses it.
+      const RecipSuggest = (() => {
+        const FIELDS = ["send_to", "send_cc", "send_bcc"];
+        const pending = {};
+        const basePh = {};
+        function clear(id) {
+          const input = document.getElementById(id);
+          delete pending[id];
+          if (!input) return;
+          input.classList.remove("has-suggest");
+          if (id in basePh) input.placeholder = basePh[id];
+          input.removeAttribute("data-suggest");
+        }
+        function set(id, value) {
+          const input = document.getElementById(id);
+          if (!input) return;
+          if (!(id in basePh)) basePh[id] = input.getAttribute("placeholder") || "";
+          value = String(value || "").trim();
+          if (!value || input.value.trim()) { clear(id); return; }
+          pending[id] = value;
+          input.classList.add("has-suggest");
+          input.setAttribute("data-suggest", value);
+          input.placeholder = `${value}　← 建议，按 Tab 填入`;
+        }
+        function install() {
+          FIELDS.forEach((id) => {
+            const input = document.getElementById(id);
+            if (!input || input._recipSuggest) return;
+            input._recipSuggest = true;
+            input.addEventListener("keydown", (ev) => {
+              if (ev.key !== "Tab" || ev.shiftKey || ev.isComposing) return;
+              const v = pending[id];
+              if (!v || input.value.trim()) return;
+              ev.preventDefault();
+              input.value = v;
+              clear(id);
+              input.setSelectionRange(v.length, v.length);
+              input.dispatchEvent(new Event("input", { bubbles: true }));
+            });
+            input.addEventListener("input", () => {
+              if (input.value.trim()) clear(id);
+            });
+          });
+        }
+        return {
+          install,
+          set,
+          clear,
+          clearAll: () => FIELDS.forEach(clear),
+          get: (id) => pending[id] || "",
+        };
+      })();
+
       // ============== 自动收信 (auto-receive) ==============
       // The schedule runs on the SERVER (per-account
       // sync.auto_receive_enabled + auto_receive_interval_minutes), so it
@@ -13042,12 +13113,18 @@
         // Cc), fall back to the last-used Cc so a series of mails to
         // the same lead-cc doesn't require re-typing.
         $("send_to").value = data.to || "";
-        let ccPrefill = data.cc || "";
-        if (!ccPrefill && mode !== "reply" && mode !== "draft" && mode !== "reedit") {
-          ccPrefill = _readLastCcAny();
+        const ccPrefill = data.cc || "";
+        let ccSuggest = data.suggestCc || "";
+        if (!ccPrefill && !ccSuggest && mode !== "reply" && mode !== "draft" && mode !== "reedit") {
+          ccSuggest = _readLastCcAny();
         }
         $("send_cc").value = ccPrefill;
         $("send_bcc").value = data.bcc || "";
+        RecipSuggest.install();
+        RecipSuggest.clearAll();
+        RecipSuggest.set("send_to", data.suggestTo || "");
+        RecipSuggest.set("send_cc", ccSuggest);
+        RecipSuggest.set("send_bcc", data.suggestBcc || "");
         // send_independently is opt-in per-open: default off, but honor
         // the caller's `send_independently: true` when it's a
         // reply-to-multiple flow that pre-picks the mode.
@@ -13057,8 +13134,8 @@
         // Reveal Cc / Bcc rows when we ended up with values (either the
         // caller passed one or the fallback filled Cc in); collapse
         // otherwise so the form stays compact for the common case.
-        setRecipientFieldVisible("cc", !!(ccPrefill && ccPrefill.trim()));
-        setRecipientFieldVisible("bcc", !!(data.bcc && data.bcc.trim()));
+        setRecipientFieldVisible("cc", !!((ccPrefill || ccSuggest || "").trim()));
+        setRecipientFieldVisible("bcc", !!((data.bcc || data.suggestBcc || "").trim()));
         $("send_subject").value = data.subject || "";
         // Auto-append the active account's signature to brand-new emails
         // and replies, but never on draft edits (the draft already saved
@@ -13971,6 +14048,7 @@
 
       function closeCompose() {
         $("compose_window").classList.remove("open");
+        try { RecipSuggest.clearAll(); } catch (_) {}
         hideCloseConfirm();
         replyingToInboxId = null;
         forwardingInboxId = null;
@@ -14084,6 +14162,15 @@
         }
       }
 
+      // Sends run in the background: the compose window closes as soon as
+      // the user clicks 发送 and the request finishes on its own. If it
+      // fails, the content is saved to 草稿箱 and (when the compose
+      // window is free) reopened so the user can fix and resend.
+      let _bgSendsInFlight = 0;
+      window.addEventListener("beforeunload", (ev) => {
+        if (_bgSendsInFlight > 0) { ev.preventDefault(); ev.returnValue = ""; }
+      });
+
       async function sendEmail() {
         const to = $("send_to").value.trim();
         const cc = $("send_cc").value.trim();
@@ -14092,66 +14179,123 @@
         const body = $("send_body").value;
         const sendIndependently = !!$("send_independently")?.checked;
         if (!to) {
-          setStatus("请填写收件人邮箱", "error");
+          setStatus(
+            RecipSuggest.get("send_to")
+              ? "收件人尚未填写：灰色的建议收件人需在收件人框按 Tab 键确认后才会填入"
+              : "请填写收件人邮箱",
+            "error",
+          );
+          $("send_to").focus();
           return;
         }
-        const btn = $("btn_send");
-        btn.disabled = true;
-        btn.textContent = t("发送中…");
+        const snap = {
+          mode: composeCurrentMode,
+          to, cc, bcc, subject, body, sendIndependently,
+          draftId: editingDraftId || null,
+          replyTo: replyingToInboxId || null,
+          fwdOf: forwardingInboxId || null,
+          attachments: (composeAttachments || []).slice(),
+        };
+        // Reset and close the compose window immediately.
+        editingDraftId = null;
+        $("send_to").value = "";
+        $("send_cc").value = "";
+        $("send_bcc").value = "";
+        $("send_subject").value = "";
+        $("send_body").value = "";
+        if ($("send_independently")) $("send_independently").checked = false;
+        setRecipientFieldVisible("cc", false);
+        setRecipientFieldVisible("bcc", false);
+        composeInitial = { to: "", cc: "", bcc: "", subject: "", body: "" };
+        composeAttachments = [];
+        composeCarrySource = null;
+        composeCarryFiles = [];
+        renderComposeAttachments();
+        renderCarryBanner();
+        closeCompose();
+
+        const label = snap.subject ? `「${snap.subject.slice(0, 40)}」` : "邮件";
+        _bgSendsInFlight++;
+        setStatus(`正在后台发送${label}…`, "info");
         try {
           await api("/api/send", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-              to,
-              cc,
-              bcc,
-              subject,
-              body,
-              draft_id: editingDraftId || null,
-              reply_to_inbox_id: replyingToInboxId || null,
-              forward_of_inbox_id: forwardingInboxId || null,
-              send_independently: sendIndependently,
+              to: snap.to,
+              cc: snap.cc,
+              bcc: snap.bcc,
+              subject: snap.subject,
+              body: snap.body,
+              draft_id: snap.draftId,
+              reply_to_inbox_id: snap.replyTo,
+              forward_of_inbox_id: snap.fwdOf,
+              send_independently: snap.sendIndependently,
             }),
           });
-          setStatus(sendIndependently
-            ? "邮件已分别独立发送,已存入已发送"
-            : "邮件发送成功，已存入已发送", "success");
-          // Remember the recipients so the next same-mode compose can
-          // prefill them. Only for forward right now — replies naturally
-          // route to the sender of the mail being replied to, so a
-          // stored "last reply recipient" would usually be wrong.
+          // Remember recipients — they come back next time as Tab-to-
+          // accept suggestions, never as auto-filled values.
           try {
-            if (composeCurrentMode === "forward") {
-              _writeLastRecipients("forward", { to, cc, bcc });
+            if (snap.mode === "forward") {
+              _writeLastRecipients("forward", { to: snap.to, cc: snap.cc, bcc: snap.bcc });
             }
-            // Every mode's Cc goes into the "cc-any" bucket used as a
-            // fallback prefill for the next plain compose.
-            if (cc) _rememberCcAcrossModes(cc);
+            if (snap.cc) _rememberCcAcrossModes(snap.cc);
           } catch (_) {}
-          editingDraftId = null;
-          $("send_to").value = "";
-          $("send_cc").value = "";
-          $("send_bcc").value = "";
-          $("send_subject").value = "";
-          $("send_body").value = "";
-          if ($("send_independently")) $("send_independently").checked = false;
-          setRecipientFieldVisible("cc", false);
-          setRecipientFieldVisible("bcc", false);
-          composeInitial = { to: "", cc: "", bcc: "", subject: "", body: "" };
-          composeAttachments = [];
-          composeCarrySource = null;
-          composeCarryFiles = [];
-          renderComposeAttachments();
-          renderCarryBanner();
-          closeCompose();
-          await refreshAll();
+          // Refresh first: refreshAll writes the 收件/已发 counts into the
+          // status bar, which would otherwise wipe the result message.
+          try { await refreshAll(); } catch (_) {}
+          setStatus(snap.sendIndependently
+            ? `${label}已分别独立发送,已存入已发送`
+            : `${label}发送成功，已存入已发送`, "success");
         } catch (err) {
-          setStatus(err.message, "error");
+          await _recoverFailedSend(snap, err);
         } finally {
-          btn.disabled = false;
-          btn.textContent = t("发送");
+          _bgSendsInFlight--;
         }
+      }
+
+      async function _recoverFailedSend(snap, err) {
+        const msg = (err && err.message) || String(err);
+        let draftId = snap.draftId;
+        let saved = false;
+        try {
+          const d = await api("/api/drafts", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              id: draftId, to: snap.to, cc: snap.cc, bcc: snap.bcc,
+              subject: snap.subject, body: snap.body,
+            }),
+          });
+          draftId = d.id;
+          saved = true;
+        } catch (_) {}
+        const busy = $("compose_window").classList.contains("open");
+        if (!busy) {
+          openCompose({
+            id: draftId,
+            mode: "draft",
+            to: snap.to, cc: snap.cc, bcc: snap.bcc,
+            subject: snap.subject, body: snap.body,
+            attachments: snap.attachments,
+            send_independently: snap.sendIndependently,
+          });
+          // Keep the reply/forward link so a successful resend still
+          // marks the original as 已回复/已转发.
+          composeCurrentMode = snap.mode;
+          replyingToInboxId = snap.replyTo;
+          forwardingInboxId = snap.fwdOf;
+          if (snap.bcc) setRecipientFieldVisible("bcc", true);
+          $("compose_hint").textContent = "发送失败，内容已恢复，可修改后重新发送";
+        }
+        try { await refreshAll(); } catch (_) {}
+        setStatus(
+          `发送失败：${msg}` +
+            (busy
+              ? (saved ? "（内容已存入草稿箱）" : "")
+              : "（已重新打开编辑窗口" + (saved ? "，并存入草稿箱" : "") + "）"),
+          "error",
+        );
       }
 
       // ============== address-chip → contact quick-edit ==============
