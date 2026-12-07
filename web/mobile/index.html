@@ -923,7 +923,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261207-c (转发/通讯录选人)
+          build 20261207-d (附件面板防闪退)
         </div>
       </div>
     </aside>
@@ -1685,15 +1685,35 @@
           row.querySelector(".icon").textContent = attachIconFor(a);
           row.querySelector(".name").textContent = a.filename || "(未命名附件)";
           row.querySelector(".size").textContent = fmtAttachSize(a.size);
-          row.onclick = () => openAttachmentSheet(email.id, a);
+          row.onclick = (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            openAttachmentSheet(email.id, a);
+          };
           listRoot.appendChild(row);
         }
       }
 
       // Attachment action sheet state. Set on open, cleared on close.
       let ATT_PENDING = null;
+      // Mobile browsers (esp. iOS Safari after returning from a tab opened
+      // via window.open) can deliver a second, synthesized click for the
+      // same tap. It lands on the scrim / sheet buttons that just appeared
+      // and instantly closes the sheet ("闪现"). Ignore close requests and
+      // sheet-button taps that arrive right after opening.
+      let _attSheetOpenedAt = 0;
+      const ATT_SHEET_GUARD_MS = 450;
+      function attSheetJustOpened() {
+        return Date.now() - _attSheetOpenedAt < ATT_SHEET_GUARD_MS;
+      }
 
       function openAttachmentSheet(recordId, att) {
+        _attSheetOpenedAt = Date.now();
+        // Drop any focus left on a sheet button from the previous use so
+        // the browser doesn't route a stray activation to it.
+        if (document.activeElement && document.activeElement.blur) {
+          try { document.activeElement.blur(); } catch (_) {}
+        }
         ATT_PENDING = { recordId, att };
         $("att_sheet_title").textContent = att.filename || "附件";
         const sizeTxt = fmtAttachSize(att.size);
@@ -3236,7 +3256,10 @@
       // The scrim is shared between drawer and importance sheet — close
       // whichever is open.
       $("scrim").onclick = () => {
-        if ($("att_sheet").classList.contains("open")) closeAttachmentSheet();
+        if ($("att_sheet").classList.contains("open")) {
+          if (attSheetJustOpened()) return;  // ghost click from the opening tap
+          closeAttachmentSheet();
+        }
         if (ContactsPicker.isOpen()) ContactsPicker.close();
         if ($("intent_sheet").classList.contains("open")) closeIntentSheet();
         if ($("imp_sheet").classList.contains("open")) closeImportanceSheet();
@@ -3297,10 +3320,18 @@
       $("rp_back").onclick = closeReply;
       $("rp_send").onclick = sendReply;
       $("rp_generate").onclick = generateReply;
-      $("att_sheet_open").onclick = attachmentOpenInline;
-      $("att_sheet_share").onclick = attachmentShare;
-      $("att_sheet_download").onclick = attachmentForceDownload;
-      $("att_sheet_cancel").onclick = closeAttachmentSheet;
+      // Sheet buttons ignore taps in the guard window right after opening
+      // (same ghost-click problem as the scrim).
+      const attGuarded = (fn) => (ev) => { if (attSheetJustOpened()) return; return fn(ev); };
+      $("att_sheet_open").onclick = attGuarded(attachmentOpenInline);
+      $("att_sheet_share").onclick = attGuarded(attachmentShare);
+      $("att_sheet_download").onclick = attGuarded(attachmentForceDownload);
+      $("att_sheet_cancel").onclick = attGuarded(closeAttachmentSheet);
+      // Restored from bfcache (back from the attachment tab): make sure no
+      // half-open overlay state survives.
+      window.addEventListener("pageshow", (ev) => {
+        if (ev.persisted && $("att_sheet").classList.contains("open")) closeAttachmentSheet();
+      });
       window.addEventListener("hashchange", router);
 
       // Escape key on physical keyboards closes the open overlay.
