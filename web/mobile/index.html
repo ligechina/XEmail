@@ -597,6 +597,12 @@
         overflow-y: auto;
       }
       .sheet.open { transform: translateY(0); }
+      /* iOS Safari: after switching to another tab (e.g. a PDF opened via
+         「打开」) and back, a sheet that stays in the DOM can be drawn from a
+         stale compositing layer — it slides up, then snaps back off-screen
+         while the DOM still says .open. Taking the closed sheet out of
+         layout (display:none) forces a fresh layer on every open. */
+      .sheet.sheet-off { display: none; }
       .rp-pick-btn {
         margin-left: 8px; border: 0; background: transparent;
         color: var(--primary); font-size: 12px; padding: 2px 6px; cursor: pointer;
@@ -923,7 +929,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261207-e (附件面板防闪退2)
+          build 20261207-f (附件面板防闪退3)
         </div>
       </div>
     </aside>
@@ -1071,7 +1077,7 @@
          share sheet so the user picks the target app: 微信转发、保存到文件、
          用 WPS 打开、邮件发出去等). Also offers plain 下载 as a last
          resort for environments where neither works. -->
-    <aside class="sheet" id="att_sheet" aria-hidden="true">
+    <aside class="sheet sheet-off" id="att_sheet" aria-hidden="true">
       <h3 id="att_sheet_title">附件</h3>
       <div class="hint" id="att_sheet_meta"></div>
       <div id="att_sheet_hint" class="hint" style="display:none"></div>
@@ -1702,6 +1708,7 @@
       // and instantly closes the sheet ("闪现"). Ignore close requests and
       // sheet-button taps that arrive right after opening.
       let _attSheetOpenedAt = 0;
+      let _attSheetOffTimer = null;
       const ATT_SHEET_GUARD_MS = 450;
       function attSheetJustOpened() {
         return Date.now() - _attSheetOpenedAt < ATT_SHEET_GUARD_MS;
@@ -1795,7 +1802,14 @@
           shareBtn.disabled = true;
           shareBtn.title = "当前浏览器不支持系统分享";
         }
-        $("att_sheet").classList.add("open");
+        const sheetEl = $("att_sheet");
+        clearTimeout(_attSheetOffTimer);
+        sheetEl.classList.remove("open");
+        sheetEl.classList.remove("sheet-off");
+        void sheetEl.offsetHeight;  // commit the off-screen start position
+        requestAnimationFrame(() => {
+          if (ATT_PENDING) sheetEl.classList.add("open");
+        });
         $("scrim").classList.add("open");
         $("att_sheet").setAttribute("aria-hidden", "false");
       }
@@ -1808,6 +1822,11 @@
           $("scrim").classList.remove("open");
         }
         ATT_PENDING = null;
+        // Drop it from layout once the slide-down finishes (see .sheet-off).
+        clearTimeout(_attSheetOffTimer);
+        _attSheetOffTimer = setTimeout(() => {
+          if (!ATT_PENDING) $("att_sheet").classList.add("sheet-off");
+        }, 260);
       }
 
       function attachmentOpenInline() {
@@ -3398,6 +3417,14 @@
       $("att_sheet_cancel").onclick = attGuarded(() => closeAttachmentSheet("cancel"));
       // Restored from bfcache (back from the attachment tab): make sure no
       // half-open overlay state survives.
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) return;
+        const sh = $("att_sheet");
+        if (sh.classList.contains("open")) {
+          // Force a fresh layer for an already-open sheet too.
+          sh.classList.add("sheet-off"); void sh.offsetHeight; sh.classList.remove("sheet-off");
+        }
+      });
       window.addEventListener("pageshow", (ev) => {
         if (ev.persisted && $("att_sheet").classList.contains("open")) closeAttachmentSheet("pageshow");
       });
