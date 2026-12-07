@@ -597,6 +597,31 @@
         overflow-y: auto;
       }
       .sheet.open { transform: translateY(0); }
+      .rp-pick-btn {
+        margin-left: 8px; border: 0; background: transparent;
+        color: var(--primary); font-size: 12px; padding: 2px 6px; cursor: pointer;
+      }
+      .fwd-att-row {
+        display: flex; align-items: center; gap: 8px;
+        font-size: 14px; color: var(--text);
+      }
+      .fwd-att-row input { width: 18px; height: 18px; flex: none; }
+      #cs_search {
+        width: 100%; box-sizing: border-box; font-size: 15px;
+        padding: 9px 12px; border: 1px solid var(--border); border-radius: 10px;
+        background: var(--surface); color: var(--text); margin-bottom: 8px;
+      }
+      #cs_list { max-height: 52dvh; overflow-y: auto; }
+      .cs-row {
+        display: flex; align-items: center; gap: 10px;
+        padding: 10px 4px; border-bottom: 1px solid var(--border);
+      }
+      .cs-row input { width: 18px; height: 18px; flex: none; }
+      .cs-row .cs-name { font-size: 15px; color: var(--text); }
+      .cs-row .cs-mail { font-size: 12px; color: var(--text-muted); word-break: break-all; }
+      .cs-row.in-field .cs-name::after {
+        content: "  已在收件栏"; font-size: 11px; color: var(--text-muted);
+      }
       .sheet h3 {
         margin: 0 0 10px;
         font-size: 17px;
@@ -852,6 +877,9 @@
       <button class="act" id="act_reply">
         <span class="glyph">↩</span><span>回复</span>
       </button>
+      <button class="act" id="act_forward">
+        <span class="glyph">↪</span><span>转发</span>
+      </button>
       <button class="act" id="act_toggle_important">
         <span class="glyph">☆</span><span>重要</span>
       </button>
@@ -895,7 +923,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261207-b (后台发送/回复即已处理)
+          build 20261207-c (转发/通讯录选人)
         </div>
       </div>
     </aside>
@@ -914,8 +942,11 @@
       </div>
       <div class="reply-body">
         <div class="reply-field">
-          <div class="reply-label">收件人</div>
-          <input type="text" id="rp_to" placeholder="to@example.com" />
+          <div class="reply-label">
+            收件人
+            <button type="button" class="rp-pick-btn" id="rp_pick_to">📇 通讯录</button>
+          </div>
+          <input type="text" id="rp_to" placeholder="to@example.com（多个用逗号分隔）" />
         </div>
         <div class="reply-field">
           <div class="reply-label">
@@ -924,6 +955,7 @@
               style="display:none;margin-left:8px;border:0;background:transparent;color:var(--primary);font-size:12px;padding:2px 6px;cursor:pointer">
               ↩↩ 填入回复全部
             </button>
+            <button type="button" class="rp-pick-btn" id="rp_pick_cc">📇 通讯录</button>
           </div>
           <input type="text" id="rp_cc" placeholder="(可选) cc1@example.com, cc2@example.com" />
         </div>
@@ -931,6 +963,10 @@
           <div class="reply-label">主题</div>
           <input type="text" id="rp_subject" placeholder="Re: ..." />
         </div>
+        <label class="reply-field fwd-att-row" id="rp_fwd_att_row" style="display:none">
+          <input type="checkbox" id="rp_fwd_att" checked />
+          <span id="rp_fwd_att_text">附带原邮件的附件</span>
+        </label>
 
         <!-- English-only auto pre-flight summary (loaded from /reply-summary) -->
         <div class="reply-summary-panel" id="rp_summary_panel" style="display:none">
@@ -961,7 +997,7 @@
         </div>
 
         <div class="reply-field">
-          <div class="reply-label">正文(生成后可编辑;「-------- 原邮件 --------」以下不要动)</div>
+          <div class="reply-label" id="rp_body_label">正文(生成后可编辑;「-------- 原邮件 --------」以下不要动)</div>
           <textarea id="rp_body" class="body" placeholder="点上面「AI 生成回复」自动生成,或直接写在这里。"></textarea>
         </div>
       </div>
@@ -1014,6 +1050,17 @@
       <div id="intent_sheet_list" style="max-height:60dvh;overflow-y:auto"></div>
       <div class="sheet-actions">
         <button id="intent_sheet_close">关闭</button>
+      </div>
+    </aside>
+
+    <!-- Contacts picker: fills 收件人 / 抄送 from the address book. -->
+    <aside class="sheet" id="contacts_sheet" aria-hidden="true">
+      <h3 id="cs_title">📇 选择收件人</h3>
+      <input type="search" id="cs_search" placeholder="搜索姓名或邮箱" autocomplete="off" />
+      <div id="cs_list"></div>
+      <div class="sheet-actions">
+        <button id="cs_cancel">取消</button>
+        <button id="cs_done" class="primary">完成</button>
       </div>
     </aside>
 
@@ -2265,6 +2312,8 @@
         $("rp_summary_body").textContent = "正在读取…";
         $("rp_save_status").textContent = "";
         $("rp_reply_all_btn").style.display = "none";
+        $("rp_fwd_att_row").style.display = "none";
+        $("rp_body_label").textContent = "正文(生成后可编辑;「-------- 原邮件 --------」以下不要动)";
         if (_draftSaveTimer) { clearTimeout(_draftSaveTimer); _draftSaveTimer = null; }
       }
 
@@ -2542,6 +2591,64 @@
         } catch (_) { /* summary is a nicety, never block reply */ }
       }
 
+      // Same quote format as desktop (the 已转发 backfill parses 时间/主题).
+      function buildForwardQuote(item) {
+        const lines = ["-------- 转发邮件 --------"];
+        const fromLine = (item.from_raw || item.from_email || "").trim();
+        const toLine = (item.to_raw || item.to_email || "").trim();
+        const ccLine = (item.cc_raw || item.cc_email || "").trim();
+        if (fromLine) lines.push(`发件人: ${fromLine}`);
+        if (toLine) lines.push(`收件人: ${toLine}`);
+        if (ccLine) lines.push(`抄送: ${ccLine}`);
+        if (item.received_at) lines.push(`时间: ${item.received_at}`);
+        if (item.subject) lines.push(`主题: ${item.subject}`);
+        lines.push("");
+        const body = (item.body || "").trim();
+        lines.push(body || "(原邮件无纯文本正文)");
+        return lines.join("\n");
+      }
+
+      async function openForward(emailId) {
+        const meta = (State.emails || []).find((e) => e.id === emailId)
+          || (State.allEmails || []).find((e) => e.id === emailId)
+          || (State.currentEmail && State.currentEmail.id === emailId ? State.currentEmail : null);
+        if (!meta) {
+          toast("请先回到收件箱,再从邮件详情点转发", "error");
+          history.replaceState(null, "", "#/");
+          router();
+          return;
+        }
+        let item = { ...meta };
+        try {
+          const bodyRes = await apiJson(`/api/emails/${encodeURIComponent(emailId)}/body`);
+          item = { ...item, ...bodyRes };
+        } catch (_) { /* best-effort */ }
+        State.compose = { mode: "forward", originalId: emailId, item, draftId: null, initial: null };
+        State.replying = State.compose;
+        resetComposer();
+        const orig = (item.subject || "").trim();
+        const subject = /^\s*(fwd?|转发)\s*[:：]/i.test(orig) ? orig : `Fwd: ${orig}`;
+        $("rp_title").textContent = subject || "转发";
+        $("rp_intent_label").textContent =
+          "转发说明(可选:告诉 AI 想对收件人说什么,会写在转发内容上方)";
+        $("rp_to").value = "";
+        $("rp_subject").value = subject;
+        $("rp_generate").textContent = "✨ AI 生成说明";
+        $("rp_body_label").textContent = "正文(可在上方写说明;「-------- 转发邮件 --------」以下为转发内容)";
+        $("rp_lang").value = "zh";
+        $("rp_body").value = "\n\n" + buildForwardQuote(item);
+        const atts = item.attachments || [];
+        if (atts.length) {
+          $("rp_fwd_att").checked = true;
+          $("rp_fwd_att_text").textContent = `附带原邮件的 ${atts.length} 个附件`;
+          $("rp_fwd_att_row").style.display = "";
+        }
+        State.compose.initial = snapshotComposerInitial();
+        $("view_reply").classList.add("open");
+        $("view_reply").setAttribute("aria-hidden", "false");
+        setTimeout(() => $("rp_to").focus(), 250);
+      }
+
       function openCompose() {
         State.compose = { mode: "new", originalId: null, item: null, draftId: null, initial: null };
         State.replying = State.compose;
@@ -2784,7 +2891,8 @@
         }
         // Hash change triggers the actual cleanup in router(). Pick the
         // destination based on whether we came from a mail detail.
-        if (State.compose && State.compose.mode === "reply" && State.compose.originalId) {
+        if (State.compose && (State.compose.mode === "reply" || State.compose.mode === "forward")
+            && State.compose.originalId) {
           location.hash = "#/mail/" + encodeURIComponent(State.compose.originalId);
         } else {
           location.hash = "#/";
@@ -2795,7 +2903,8 @@
         if (!State.compose) return;
         const intent = ($("rp_intent").value || "").trim();
         if (!intent) {
-          toast(State.compose.mode === "reply" ? "请先填写回复意图" : "请先填写撰写意图", "error");
+          toast(State.compose.mode === "reply" ? "请先填写回复意图"
+            : State.compose.mode === "forward" ? "请先填写转发说明" : "请先填写撰写意图", "error");
           $("rp_intent").focus();
           return;
         }
@@ -2820,10 +2929,12 @@
           });
           const newText = ((res.reply_text || res.body_text) || "").trimEnd();
           const bodyEl = $("rp_body");
-          if (State.compose.mode === "reply") {
-            // Splice: keep「-------- 原邮件 --------」intact, replace above it.
+          if (State.compose.mode === "reply" || State.compose.mode === "forward") {
+            // Splice: keep the quote block intact, replace above it.
             const body = bodyEl.value;
-            const marker = "-------- 原邮件 --------";
+            const marker = State.compose.mode === "forward"
+              ? "-------- 转发邮件 --------"
+              : "-------- 原邮件 --------";
             const idx = body.indexOf(marker);
             if (idx >= 0) bodyEl.value = `${newText}\n\n${body.slice(idx)}`;
             else bodyEl.value = newText;
@@ -2864,6 +2975,12 @@
         const draftId = c.draftId || null;
         const payload = { to, cc, subject, body };
         if (mode === "reply" && originalId) payload.reply_to_inbox_id = originalId;
+        if (mode === "forward" && originalId) {
+          payload.forward_of_inbox_id = originalId;
+          if ($("rp_fwd_att_row").style.display !== "none" && $("rp_fwd_att").checked) {
+            payload.attach_from_inbox_id = originalId;
+          }
+        }
         // Mark composer clean so closeReply doesn't save a draft we would
         // immediately delete on success.
         c.initial = snapshotComposerInitial();
@@ -2885,11 +3002,11 @@
             } catch (_) { /* non-fatal — a stale draft is cosmetic */ }
             State.drafts = null;
           }
-          if (mode === "reply" && originalId) {
+          if ((mode === "reply" || mode === "forward") && originalId) {
             const orig = (State.allEmails || []).find((e) => e.id === originalId)
               || (State.currentEmail && State.currentEmail.id === originalId ? State.currentEmail : null);
-            // Server flips 重要 mail to 已处理 on reply; mirror it locally.
-            const patch = { replied: true };
+            // Server flips 重要 mail to 已处理 on reply/forward; mirror it locally.
+            const patch = mode === "forward" ? { forwarded: true } : { replied: true };
             if (orig && orig.important) patch.handled = true;
             if (State.currentEmail && State.currentEmail.id === originalId) {
               Object.assign(State.currentEmail, patch);
@@ -2963,6 +3080,95 @@
         }, { passive: true });
       })();
 
+      // ===== Contacts picker (收件人 / 抄送) =====
+      const ContactsPicker = (() => {
+        let target = "rp_to";
+        let contacts = null;
+        const picked = new Map();  // email(lower) → "Name <email>"
+
+        function fmt(c) {
+          const name = (c.name || "").trim();
+          return name ? `${name.replace(/[<>,"]/g, " ").trim()} <${c.email}>` : c.email;
+        }
+        function inField() {
+          return new Set(parseAddressList($(target).value).map((a) => a.email));
+        }
+        function render() {
+          const q = ($("cs_search").value || "").trim().toLowerCase();
+          const list = $("cs_list");
+          list.innerHTML = "";
+          if (!contacts) {
+            list.innerHTML = `<div class="list-empty" style="padding:20px 0">加载中…</div>`;
+            return;
+          }
+          const already = inField();
+          const rows = contacts.filter((c) => !q
+            || (c.name || "").toLowerCase().includes(q)
+            || (c.email || "").toLowerCase().includes(q)
+            || (c.tags || []).some((t) => String(t).toLowerCase().includes(q)));
+          if (!rows.length) {
+            list.innerHTML = `<div class="list-empty" style="padding:20px 0">${
+              contacts.length ? "没有匹配的联系人" : "通讯录为空。可在电脑端「设置 → 通讯录」中添加。"}</div>`;
+            return;
+          }
+          for (const c of rows) {
+            const key = (c.email || "").toLowerCase();
+            const row = document.createElement("label");
+            row.className = "cs-row" + (already.has(key) ? " in-field" : "");
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.checked = picked.has(key);
+            cb.onchange = () => { cb.checked ? picked.set(key, fmt(c)) : picked.delete(key); updateDone(); };
+            const txt = document.createElement("div");
+            const n = document.createElement("div"); n.className = "cs-name"; n.textContent = c.name || c.email;
+            const m = document.createElement("div"); m.className = "cs-mail"; m.textContent = c.email;
+            txt.append(n, m);
+            row.append(cb, txt);
+            list.appendChild(row);
+          }
+        }
+        function updateDone() {
+          $("cs_done").textContent = picked.size ? `完成（${picked.size}）` : "完成";
+        }
+        async function open(fieldId) {
+          target = fieldId;
+          picked.clear();
+          updateDone();
+          $("cs_title").textContent = fieldId === "rp_cc" ? "📇 选择抄送人" : "📇 选择收件人";
+          $("cs_search").value = "";
+          if (document.activeElement) document.activeElement.blur();
+          $("contacts_sheet").classList.add("open");
+          $("contacts_sheet").setAttribute("aria-hidden", "false");
+          $("scrim").classList.add("open");
+          render();
+          try {
+            contacts = await apiJson("/api/contacts");
+          } catch (err) {
+            contacts = contacts || [];
+            toast("读取通讯录失败:" + err.message, "error");
+          }
+          render();
+        }
+        function close() {
+          $("contacts_sheet").classList.remove("open");
+          $("contacts_sheet").setAttribute("aria-hidden", "true");
+          if (!$("drawer").classList.contains("open")) $("scrim").classList.remove("open");
+        }
+        function done() {
+          const el = $(target);
+          const have = inField();
+          const add = [...picked.entries()].filter(([k]) => !have.has(k)).map(([, v]) => v);
+          if (add.length) {
+            const cur = el.value.trim().replace(/[,，]\s*$/, "");
+            el.value = cur ? `${cur}, ${add.join(", ")}` : add.join(", ");
+            el.dispatchEvent(new Event("input", { bubbles: true }));
+            toast(`已添加 ${add.length} 位`, "success");
+          }
+          close();
+        }
+        return { open, close, done, render, isOpen: () => $("contacts_sheet").classList.contains("open") };
+      })();
+
       // ===== URL hash routing =====
       function router() {
         const h = location.hash || "#/";
@@ -2970,6 +3176,13 @@
         if (replyMatch) {
           openReply(decodeURIComponent(replyMatch[1])).catch((e) =>
             toast("打开回复失败:" + e.message, "error"),
+          );
+          return;
+        }
+        const fwdMatch = h.match(/^#\/forward\/(.+)$/);
+        if (fwdMatch) {
+          openForward(decodeURIComponent(fwdMatch[1])).catch((e) =>
+            toast("打开转发失败:" + e.message, "error"),
           );
           return;
         }
@@ -3024,6 +3237,7 @@
       // whichever is open.
       $("scrim").onclick = () => {
         if ($("att_sheet").classList.contains("open")) closeAttachmentSheet();
+        if (ContactsPicker.isOpen()) ContactsPicker.close();
         if ($("intent_sheet").classList.contains("open")) closeIntentSheet();
         if ($("imp_sheet").classList.contains("open")) closeImportanceSheet();
         if ($("drawer").classList.contains("open")) closeDrawer();
@@ -3052,6 +3266,15 @@
       $("rp_subject").addEventListener("input", scheduleDraftSave);
       $("rp_body").addEventListener("input", scheduleDraftSave);
       $("rp_reply_all_btn").onclick = fillReplyAll;
+      $("rp_pick_to").onclick = () => ContactsPicker.open("rp_to");
+      $("rp_pick_cc").onclick = () => ContactsPicker.open("rp_cc");
+      $("cs_cancel").onclick = () => ContactsPicker.close();
+      $("cs_done").onclick = () => ContactsPicker.done();
+      $("cs_search").addEventListener("input", () => ContactsPicker.render());
+      $("act_forward").onclick = () => {
+        if (!State.currentEmail) return;
+        location.hash = "#/forward/" + encodeURIComponent(State.currentEmail.id);
+      };
       $("rp_history_btn").onclick = openIntentSheet;
       $("intent_sheet_close").onclick = closeIntentSheet;
       $("btn_search").onclick = openSearchMode;
@@ -3085,6 +3308,7 @@
       document.addEventListener("keydown", (e) => {
         if (e.key === "Escape") {
           if ($("att_sheet").classList.contains("open")) closeAttachmentSheet();
+          else if (ContactsPicker.isOpen()) ContactsPicker.close();
           else if ($("intent_sheet").classList.contains("open")) closeIntentSheet();
           else if ($("imp_sheet").classList.contains("open")) closeImportanceSheet();
           else if ($("view_reply").classList.contains("open")) closeReply();
