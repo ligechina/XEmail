@@ -3393,14 +3393,27 @@ def start_receive_task(
     # classify via write_emails at end) and interleaving them can silently
     # overwrite in-flight rows. If another task is running, hand back that
     # one so the UI reopens its modal instead of spawning a conflict.
-    existing = task_registry.active_for(user.id)
-    if existing:
-        return _task_snapshot_to_info(existing)
-
     acc = _active_account_for(user)
+    days = (req.days if req and req.days is not None else None)
+    with _receive_start_lock:
+        existing = task_registry.active_for(user.id)
+        if existing:
+            return _task_snapshot_to_info(existing)
+        task = _launch_receive_task(user.id, acc, days, auto=False)
+    return _task_snapshot_to_info(task)
+
+
+# Serializes the "is a task running? → create one" check so the HTTP start
+# endpoint and the auto-receive scheduler can't both spawn a receive for
+# the same user at the same moment.
+_receive_start_lock = threading.Lock()
+
+
+def _launch_receive_task(
+    owner_id: str, acc: Dict, days: Optional[int], *, auto: bool
+) -> "task_registry.Task":
     settings = acc["settings"]
     active_id = acc["id"]
-    days = (req.days if req and req.days is not None else None)
     if days is None:
         sync_cfg = acc.get("sync") or {}
         days = int(sync_cfg.get("fetch_days") or SyncSettings().fetch_days)
@@ -3411,11 +3424,13 @@ def start_receive_task(
     known_uids_by_mailbox = list_known_imap_uids_by_mailbox(active_id)
 
     task = task_registry.create_task(
-        kind="receive", owner=user.id, label="收取邮件",
+        kind="receive", owner=owner_id,
+        label="自动收信" if auto else "收取邮件",
     )
     task_registry.set_progress(
         task.id, phase="connecting", index=0, total=0,
         skipped_count=0, cum_fetched=0, cum_stored=0,
+        auto=auto, account_id=active_id,
     )
 
     def worker(control: TaskControl) -> Dict[str, Any]:
@@ -3547,7 +3562,68 @@ def start_receive_task(
             raise
 
     task_registry.run_task(task, wrapped_worker)
-    return _task_snapshot_to_info(task)
+    return task
+
+
+# -------- server-side auto-receive scheduler --------
+# Runs in the backend process, so auto-receive keeps working when no
+# browser tab / phone / desktop window is open (the old client-side
+# setInterval only fired while a page was open and was reset by every
+# refreshAll()). Per-account opt-in via sync.auto_receive_enabled.
+
+_AUTO_RECEIVE_TICK_S = 30
+_auto_receive_last: Dict[str, float] = {}
+
+
+def _auto_receive_tick(now: float) -> None:
+    for acc in list_accounts():
+        acc_id = acc.get("id") or ""
+        owner = acc.get("owner_user_id") or ""
+        sync = SyncSettings(**(acc.get("sync") or {}))
+        if not acc_id or not owner or not sync.auto_receive_enabled:
+            _auto_receive_last.pop(acc_id, None)
+            continue
+        interval = max(1, int(sync.auto_receive_interval_minutes or 15)) * 60
+        last = _auto_receive_last.get(acc_id)
+        if last is None:
+            # First sighting (server start / just enabled): run ~1 min
+            # from now instead of waiting a full interval.
+            _auto_receive_last[acc_id] = now - interval + 60
+            continue
+        if now - last < interval:
+            continue
+        with _receive_start_lock:
+            # Another task for this user is running (manual receive,
+            # classify, …) → try again next tick without resetting.
+            if task_registry.active_for(owner):
+                continue
+            _auto_receive_last[acc_id] = now
+            try:
+                _launch_receive_task(owner, acc, None, auto=True)
+            except Exception as exc:  # noqa: BLE001
+                import logging as _logging
+                _logging.getLogger(__name__).warning(
+                    "auto-receive launch failed account=%s: %s", acc_id, exc,
+                )
+
+
+def _auto_receive_loop() -> None:
+    import logging as _logging
+    import time as _time
+    log = _logging.getLogger(__name__)
+    while True:
+        try:
+            _auto_receive_tick(_time.time())
+        except Exception as exc:  # noqa: BLE001
+            log.warning("auto-receive tick failed: %s", exc)
+        _time.sleep(_AUTO_RECEIVE_TICK_S)
+
+
+@app.on_event("startup")
+def _start_auto_receive_scheduler() -> None:
+    threading.Thread(
+        target=_auto_receive_loop, name="auto-receive", daemon=True
+    ).start()
 
 
 @app.post("/api/tasks/classify-unsorted/start", response_model=TaskInfo)
@@ -4377,11 +4453,46 @@ def save_config(
         set_user_active_account(user.id, acc_id)
     else:
         target = _active_account_for(user)
+        if payload.sync is not None:
+            sync_dict = _merge_sync_keep_auto(target, payload.sync)
         update_account(
             target["id"],
             {"settings": settings_dict, "sync": sync_dict},
         )
     return {"status": "ok"}
+
+
+def _merge_sync_keep_auto(existing_acc: Optional[Dict], sync: SyncSettings) -> Dict:
+    """Older settings forms don't know about auto_receive_enabled; don't let
+    a save from them silently switch the server scheduler off."""
+    out = sync.model_dump()
+    if "auto_receive_enabled" not in sync.model_fields_set:
+        prev = ((existing_acc or {}).get("sync") or {}).get("auto_receive_enabled")
+        out["auto_receive_enabled"] = bool(prev)
+    return out
+
+
+class AutoReceiveToggleRequest(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/accounts/{account_id}/auto-receive")
+def set_auto_receive(
+    account_id: str,
+    payload: AutoReceiveToggleRequest,
+    user: User = Depends(current_user),
+) -> Dict[str, Any]:
+    _assert_owner_or_admin(account_id, user)
+    acc = get_account(account_id)
+    if acc is None:
+        raise HTTPException(status_code=404, detail="账号不存在。")
+    sync = SyncSettings(**(acc.get("sync") or {})).model_dump()
+    sync["auto_receive_enabled"] = bool(payload.enabled)
+    update_account(account_id, {"sync": sync})
+    return {
+        "auto_receive_enabled": sync["auto_receive_enabled"],
+        "auto_receive_interval_minutes": sync["auto_receive_interval_minutes"],
+    }
 
 
 # -------- accounts --------
@@ -4454,7 +4565,7 @@ def api_update_account(
     if payload.settings is not None:
         fields["settings"] = payload.settings.model_dump()
     if payload.sync is not None:
-        fields["sync"] = payload.sync.model_dump()
+        fields["sync"] = _merge_sync_keep_auto(get_account(account_id), payload.sync)
     try:
         updated = update_account(account_id, fields)
     except ValueError:
@@ -4668,6 +4779,7 @@ def _maybe_auto_forward(record: Dict[str, Any]) -> bool:
             )
     if did_send:
         record["auto_forwarded_folders"] = sorted(already)
+        record["forwarded"] = True
     return did_send
 
 
@@ -4846,6 +4958,12 @@ def send_mail(
         if parent_email is not None:
             parent_email["replied"] = True
             upsert_email(parent_email)
+
+    if payload.forward_of_inbox_id:
+        fwd_parent = get_email(payload.forward_of_inbox_id)
+        if fwd_parent is not None and fwd_parent.get("account_id") == active_id:
+            fwd_parent["forwarded"] = True
+            upsert_email(fwd_parent)
 
     return SendResult(status="ok", detail="邮件发送成功")
 

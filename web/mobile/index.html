@@ -282,6 +282,20 @@
         background: var(--primary-soft);
         color: var(--primary);
       }
+      .badge-replied {
+        font-size: 11px;
+        padding: 1px 6px;
+        border-radius: 4px;
+        background: #dcfce7;
+        color: #166534;
+      }
+      .badge-forwarded {
+        font-size: 11px;
+        padding: 1px 6px;
+        border-radius: 4px;
+        background: #f3e8ff;
+        color: #6b21a8;
+      }
       .badge-attach {
         font-size: 11px;
         padding: 1px 6px;
@@ -436,7 +450,7 @@
         position: fixed;
         inset: 0;
         background: rgba(0, 0, 0, 0.45);
-        z-index: 40;
+        z-index: 80;  /* above .reply-view (70) so sheets opened from the composer get a backdrop */
         opacity: 0;
         pointer-events: none;
         transition: opacity 0.18s ease;
@@ -450,7 +464,7 @@
         width: 82vw;
         max-width: 340px;
         background: var(--surface);
-        z-index: 50;
+        z-index: 85;
         transform: translateX(-100%);
         transition: transform 0.22s ease;
         box-shadow: 2px 0 14px rgba(0, 0, 0, 0.22);
@@ -573,7 +587,7 @@
         right: 0;
         bottom: 0;
         background: var(--surface);
-        z-index: 60;
+        z-index: 90;  /* must sit above .reply-view (70) — 📜 历史 opens from the composer */
         transform: translateY(100%);
         transition: transform 0.22s ease;
         box-shadow: 0 -2px 14px rgba(0, 0, 0, 0.22);
@@ -871,6 +885,7 @@
         <button class="drawer-action" id="drw_compose">
           ✍️ 写新邮件
         </button>
+        <button class="drawer-action" id="drw_sent">📤 已发送</button>
         <button class="drawer-action" id="drw_drafts">
           📝 草稿 <span id="drw_drafts_count" style="color:var(--text-muted);font-weight:400"></span>
         </button>
@@ -880,7 +895,7 @@
         </a>
         <button class="drawer-action danger" id="drw_logout">退出登录</button>
         <div style="margin-top:12px;font-size:11px;color:var(--muted);text-align:center;opacity:.6">
-          build 20261130-p (已处理样式)
+          build 20261207-a (已发送/已转发/自动收信)
         </div>
       </div>
     </aside>
@@ -1132,6 +1147,7 @@
         compose: null,
         replying: null,
         drafts: [],  // cached /api/drafts response, refreshed on drawer open
+        sent: null,  // cached /api/sent (non-deleted), null = not loaded
         search: "",  // active list filter keyword (lowercased, trimmed)
       };
 
@@ -1200,18 +1216,26 @@
       // then filter client-side per currentFolder. This is what desktop
       // does, and it lets the drawer show per-folder counts without a
       // second round-trip (counts come from State.allEmails).
-      async function loadEmails() {
-        $("view_root").innerHTML = `<div class="list-loading"><span class="spinner"></span> 加载中…</div>`;
+      let _lastEmailsLoad = 0;
+      async function loadEmails({ quiet = false } = {}) {
+        if (!quiet) {
+          $("view_root").innerHTML = `<div class="list-loading"><span class="spinner"></span> 加载中…</div>`;
+        }
         try {
           const items = await apiJson("/api/emails");
+          _lastEmailsLoad = Date.now();
           State.allEmails = Array.isArray(items)
             ? items.filter((x) => !x.deleted)
             : [];
           applyFolderFilter();
           renderDrawerFolders();  // counts just changed
-          renderList();
+          // A quiet background refresh must not yank the user out of a
+          // mail detail / sent / drafts view — only re-render the list
+          // when the list is what's on screen.
+          const h = location.hash || "#/";
+          if (!quiet || h === "#/" || h === "") renderList();
         } catch (err) {
-          $("view_root").innerHTML = `<div class="list-empty">加载失败:${err.message}</div>`;
+          if (!quiet) $("view_root").innerHTML = `<div class="list-empty">加载失败:${err.message}</div>`;
         }
       }
 
@@ -1330,6 +1354,30 @@
         }
       }
 
+      function isForwarded(e) {
+        return !!e.forwarded || (Array.isArray(e.auto_forwarded_folders) && e.auto_forwarded_folders.length > 0);
+      }
+
+      // ↩ 已回复 / ➡ 已转发 chips; returns how many were added.
+      function appendProcessedBadges(container, e) {
+        let n = 0;
+        if (e.replied) {
+          const b = document.createElement("span");
+          b.className = "badge-replied";
+          b.textContent = "↩ 已回复";
+          container.appendChild(b);
+          n++;
+        }
+        if (isForwarded(e)) {
+          const b = document.createElement("span");
+          b.className = "badge-forwarded";
+          b.textContent = "➡ 已转发";
+          container.appendChild(b);
+          n++;
+        }
+        return n;
+      }
+
       function renderList() {
         refreshTopbarForList();
         $("title_main").textContent = folderLabel(State.currentFolder);
@@ -1395,6 +1443,7 @@
             b.textContent = "📌 置顶";
             badges.appendChild(b);
           }
+          appendProcessedBadges(badges, e);
           const attCount = Array.isArray(e.attachments) ? e.attachments.length : 0;
           if (attCount > 0) {
             const b = document.createElement("span");
@@ -1433,6 +1482,7 @@
             <div class="meta-row"><span class="label">发件</span><span class="val" id="rd_from"></span></div>
             <div class="meta-row"><span class="label">收件</span><span class="val" id="rd_to"></span></div>
             <div class="meta-row"><span class="label">时间</span><span class="val" id="rd_time"></span></div>
+            <div class="meta-row" id="rd_state_row" style="display:none"><span class="label">状态</span><span class="val badges" id="rd_state" style="display:flex;gap:4px;flex-wrap:wrap"></span></div>
           </div>
           <div id="rd_attach_slot"></div>
           <div class="read-body" id="rd_body"><div class="list-loading"><span class="spinner"></span> 加载正文…</div></div>
@@ -1441,6 +1491,7 @@
         root.querySelector("#rd_from").textContent = email.from_raw || email.from_email || "";
         root.querySelector("#rd_to").textContent = email.to_raw || email.to_email || "";
         root.querySelector("#rd_time").textContent = email.received_at || "";
+        if (appendProcessedBadges($("rd_state"), email)) $("rd_state_row").style.display = "";
         renderAttachments(email);
 
         // Auto-mark-as-read on open (if currently unread), matches desktop UX.
@@ -1722,7 +1773,8 @@
 
       function goBack() {
         State.currentEmail = null;
-        location.hash = "#/";
+        const h = location.hash || "";
+        location.hash = h.startsWith("#/sent/") ? "#/sent" : "#/";
       }
 
       async function doRefresh() {
@@ -1770,12 +1822,14 @@
           btn.innerHTML = `<span class="spinner"></span> ${escapeHtml(phaseTxt)}`;
 
           if (info.status === "done" || info.status === "error" || info.status === "cancelled") {
+            const auto = !!(info.progress && info.progress.auto);
             if (info.status === "done") {
               const r = info.result || {};
               const f = r.fetched ?? 0;
               const s = r.stored ?? 0;
-              toast(`收取完成: 服务器返回 ${f} 封,新增 ${s} 封`, "success");
-              await loadEmails();
+              if (!auto) toast(`收取完成: 服务器返回 ${f} 封,新增 ${s} 封`, "success");
+              else if (s > 0) toast(`自动收信:新增 ${s} 封`, "success");
+              await loadEmails({ quiet: auto });
             } else if (info.status === "cancelled") {
               toast("收取已取消", "info");
             } else {
@@ -1816,7 +1870,10 @@
       // the user left running (e.g. clicked 收取 on desktop, then switched
       // to phone; or backgrounded the mobile tab while a fetch ran). This
       // is a silent reattach — no toast on entry, only on completion.
+      let _reattachBusy = false;
       async function reattachActiveReceiveTask() {
+        if (_reattachBusy) return;
+        _reattachBusy = true;
         try {
           const resp = await apiJson("/api/tasks/active");
           const task = resp && resp.task;
@@ -1836,7 +1893,23 @@
         } catch (_) {
           // Best-effort — don't surface errors; the next manual 收取 will
           // show them.
+        } finally {
+          _reattachBusy = false;
         }
+      }
+
+      // Server-side auto-receive keeps fetching while this page is closed or
+      // backgrounded. Follow any running fetch, and when the phone brings
+      // the tab back, quietly pull the latest list.
+      function installAutoReceiveFollower() {
+        setInterval(() => {
+          if (!document.hidden) reattachActiveReceiveTask();
+        }, 60 * 1000);
+        document.addEventListener("visibilitychange", () => {
+          if (document.hidden) return;
+          reattachActiveReceiveTask();
+          if (Date.now() - _lastEmailsLoad > 60 * 1000) loadEmails({ quiet: true });
+        });
       }
 
       // State for the AI-suggest sheet. Set on open, cleared on close.
@@ -2601,6 +2674,103 @@
         }
       }
 
+      // ===== Sent (已发送) =====
+      function sentViewChrome(title, sub) {
+        State.currentEmail = null;
+        $("topbar_search").style.display = "none";
+        $("topbar_normal").style.display = "";
+        $("title_main").textContent = title;
+        $("title_sub").textContent = sub || "";
+        $("btn_back").style.display = "";
+        $("btn_refresh").style.display = "none";
+        $("bottombar").style.display = "none";
+        $("main_scroll").classList.remove("with-bottombar");
+      }
+
+      async function loadSent() {
+        const items = await apiJson("/api/sent");
+        State.sent = (Array.isArray(items) ? items : []).filter((x) => !x.deleted);
+        return State.sent;
+      }
+
+      async function renderSentList() {
+        sentViewChrome("📤 已发送");
+        const root = $("view_root");
+        root.innerHTML = `<div class="list-loading"><span class="spinner"></span> 加载中…</div>`;
+        try {
+          await loadSent();
+        } catch (err) {
+          root.innerHTML = `<div class="list-empty">加载失败:${escapeHtml(err.message)}</div>`;
+          return;
+        }
+        if (State.sent.length === 0) {
+          root.innerHTML = `<div class="list-empty">还没有已发送的邮件</div>`;
+          return;
+        }
+        root.innerHTML = "";
+        for (const m of State.sent) {
+          const row = document.createElement("div");
+          row.className = "mail-row";
+          row.innerHTML = `
+            <div class="dot-col"><div class="dot" style="background:transparent"></div></div>
+            <div class="body-col">
+              <div class="top-line">
+                <div class="from"></div>
+                <div class="time"></div>
+              </div>
+              <div class="subject"></div>
+              <div class="snippet"></div>
+              <div class="badges"></div>
+            </div>
+          `;
+          row.querySelector(".from").textContent = `致 ${m.to_email || "(无收件人)"}`;
+          row.querySelector(".time").textContent = fmtTime(m.sent_at);
+          row.querySelector(".subject").textContent = m.subject || "(无主题)";
+          row.querySelector(".snippet").textContent =
+            (m.body || "").trim().slice(0, 120).replace(/\s+/g, " ");
+          const attCount = Array.isArray(m.attachments) ? m.attachments.length : 0;
+          if (attCount > 0) {
+            const b = document.createElement("span");
+            b.className = "badge-attach";
+            b.textContent = `📎 ${attCount}`;
+            row.querySelector(".badges").appendChild(b);
+          }
+          row.onclick = () => { location.hash = "#/sent/" + encodeURIComponent(m.id); };
+          root.appendChild(row);
+        }
+      }
+
+      async function renderSentDetail(id) {
+        if (!State.sent || !State.sent.some((x) => x.id === id)) {
+          try { await loadSent(); } catch (_) {}
+        }
+        const m = (State.sent || []).find((x) => x.id === id);
+        if (!m) {
+          toast("未找到该邮件", "error");
+          location.hash = "#/sent";
+          return;
+        }
+        sentViewChrome(m.subject || "(无主题)", `致 ${m.to_email || ""}`);
+        const root = $("view_root");
+        root.innerHTML = `
+          <div class="read-header">
+            <h2 class="subject"></h2>
+            <div class="meta-row"><span class="label">收件</span><span class="val" id="sd_to"></span></div>
+            <div class="meta-row" id="sd_cc_row"><span class="label">抄送</span><span class="val" id="sd_cc"></span></div>
+            <div class="meta-row"><span class="label">时间</span><span class="val" id="sd_time"></span></div>
+          </div>
+          <div id="rd_attach_slot"></div>
+          <div class="read-body"><pre id="sd_body"></pre></div>
+        `;
+        root.querySelector(".subject").textContent = m.subject || "(无主题)";
+        $("sd_to").textContent = m.to_email || "";
+        if (m.cc_email) $("sd_cc").textContent = m.cc_email;
+        else $("sd_cc_row").style.display = "none";
+        $("sd_time").textContent = m.sent_at || "";
+        $("sd_body").textContent = m.body || "(空邮件)";
+        renderAttachments(m);
+      }
+
       async function closeReply() {
         // Flush any pending debounced save BEFORE the hash change wipes
         // State.compose — otherwise the user loses the last few seconds
@@ -2699,7 +2869,8 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
           });
-          toast("发送成功", "success");
+          toast("发送成功,已存入「已发送」", "success");
+          State.sent = null;
           // Successful send supersedes the draft — throw it away.
           if (State.compose && State.compose.draftId) {
             try {
@@ -2715,6 +2886,9 @@
             State.currentEmail.id === State.compose.originalId
           ) {
             State.currentEmail.replied = true;
+          }
+          if (State.compose.mode === "reply" && State.compose.originalId) {
+            patchEmailInAll(State.compose.originalId, { replied: true });
           }
           // Mark composer clean so closeReply's flush doesn't resurrect
           // the just-deleted draft.
@@ -2803,6 +2977,15 @@
           State.compose = null;
           State.replying = null;
         }
+        if (h === "#/sent") {
+          renderSentList();
+          return;
+        }
+        const sentMatch = h.match(/^#\/sent\/(.+)$/);
+        if (sentMatch) {
+          renderSentDetail(decodeURIComponent(sentMatch[1]));
+          return;
+        }
         const mailMatch = h.match(/^#\/mail\/(.+)$/);
         if (mailMatch) {
           renderDetail(decodeURIComponent(mailMatch[1])).catch((e) =>
@@ -2834,6 +3017,10 @@
       $("drw_drafts").onclick = () => {
         closeDrawer();
         location.hash = "#/drafts";
+      };
+      $("drw_sent").onclick = () => {
+        closeDrawer();
+        location.hash = "#/sent";
       };
       // Draft auto-save: watch the three fields the user can edit and
       // schedule a debounced save after each input. Listeners stay installed
@@ -2899,6 +3086,7 @@
           // this tab), pick it up so the drawer button reflects its progress
           // and the list refreshes on completion.
           reattachActiveReceiveTask();
+          installAutoReceiveFollower();
         } catch (err) {
           if (err && err.message !== "unauthenticated") {
             toast("加载失败:" + err.message, "error");

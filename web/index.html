@@ -1851,6 +1851,12 @@
         border-color: #86efac;
         margin-left: 6px;
       }
+      .mail-item .tag.forwarded-tag {
+        color: #6b21a8;
+        background: #f3e8ff;
+        border-color: #d8b4fe;
+        margin-left: 6px;
+      }
       .mail-item.unread .who,
       .mail-item.unread .subject {
         font-weight: 700;
@@ -3290,7 +3296,7 @@
           </button>
           <label
             id="auto_receive_toggle_label"
-            title="开启后每隔 N 分钟自动收信一次；N 在「⚙ 设置 → 服务器同步 → 自动收信间隔」中配置。开关状态记录在本机浏览器,切账号或清缓存会重置。"
+            title="开启后每隔 N 分钟自动收信一次；N 在「⚙ 设置 → 服务器同步 → 自动收信间隔」中配置。由服务器在后台执行,关闭窗口、锁屏或只用手机时也会照常收信。"
             style="display:inline-flex;align-items:center;gap:5px;cursor:pointer;user-select:none;margin-left:2px;font-size:12px;white-space:nowrap"
           >
             <input
@@ -4685,6 +4691,7 @@
       let composeCarryFiles = [];
       let composeCurrentMode = "new";
       let replyingToInboxId = null;
+      let forwardingInboxId = null;
       let folders = [];
       let MAIL_SEARCH = { keyword: "", scope: "fulltext" };
       let FOLDER_MENU_STATE = null;
@@ -5017,6 +5024,14 @@
             return;
           }
           if (resp && resp.task) {
+            // Server-scheduled auto-receive: follow it silently instead of
+            // popping the progress modal on every page load.
+            if (resp.task.kind === "receive" && resp.task.progress?.auto) {
+              attach(resp.task, (info) => {
+                try { AutoReceive.onAutoDone(info); } catch (_) {}
+              }, true);
+              return;
+            }
             const onDone = KIND_ON_DONE[resp.task.kind] || null;
             attach(resp.task, onDone, false);
           }
@@ -5066,6 +5081,7 @@
 
         return {
           start, reattachIfActive, isRunning, isSilent, promoteToVisible,
+          attachSilent: (info, onDone) => attach(info, onDone, true),
           pauseCurrent, resumeCurrent, cancelCurrent, closeCurrent,
           setKindDoneHook,
         };
@@ -9302,6 +9318,9 @@
               (x) => x.__record_type === "sent" || !!x.read
             ),
             replied: repliedRollup,
+            forwarded: inboxOnly.some(
+              (x) => !!x.forwarded || (x.auto_forwarded_folders || []).length > 0
+            ),
           };
           out.push(merged);
         }
@@ -10554,6 +10573,11 @@
         const repliedTag = item.replied
           ? `<span class="tag replied-tag" title="已回复">${t("↩ 已回复")}</span>`
           : "";
+        const isForwarded =
+          !!item.forwarded || (item.auto_forwarded_folders || []).length > 0;
+        const forwardedTag = isForwarded
+          ? `<span class="tag forwarded-tag" title="已转发">${t("➡ 已转发")}</span>`
+          : "";
         // Merged-row time should reflect the latest activity across both
         // inbound and outbound items — falling back to received_at for
         // non-merged rows.
@@ -10569,6 +10593,7 @@
             <div>
               <span class="tag">${escapeHtml(item.category || "其他")}</span>
               ${repliedTag}
+              ${forwardedTag}
               ${mergedTag}
             </div>
           </div>`;
@@ -11072,9 +11097,11 @@
         const handledBtnHtml = item.important && !item.handled
           ? `<button class="btn" id="btn_handled" title="${t("标记为已处理并移出「重要」")}">${handledLabel}</button>`
           : "";
-        const repliedTag = item.replied
+        const repliedTag = (item.replied
           ? `<span class="label" style="color:var(--success);margin-left:8px">${t("↩ 已回复")}</span>`
-          : "";
+          : "") + ((item.forwarded || (item.auto_forwarded_folders || []).length > 0)
+          ? `<span class="label" style="color:#7e22ce;margin-left:8px">${t("➡ 已转发")}</span>`
+          : "");
         const importantTag = item.important
           ? `<span class="important-badge ${item.handled ? "handled" : ""}" style="margin-left:8px" title="${item.handled ? t("重要 · 已处理") : t("重要 · 待处理")}">${item.handled ? t("重要 (已处理)") : t("重要")}</span>`
           : "";
@@ -12892,109 +12919,113 @@
       }
 
       // ============== 自动收信 (auto-receive) ==============
-      // Client-side scheduler that fires receiveEmails() every N minutes
-      // when the toolbar toggle is on. N is per-account, read from
-      // ACTIVE_ACCOUNT.sync.auto_receive_interval_minutes (settings page
-      // writes it via /api/accounts/{id}).
-      //
-      // Design choices:
-      //   • Toggle state is a per-account, per-browser localStorage flag
-      //     (`auto_receive_on:<account_id>`). It's a browser-side switch,
-      //     not persisted per-account — one browser can want auto-fetch
-      //     while another quietly does not.
-      //   • If another background task is already running (TaskPoll.isRunning),
-      //     skip THIS tick and try again next interval — never queue up
-      //     receives. Backend enforces one task per user anyway.
-      //   • On account switch or logout the timer is torn down; the next
-      //     mount re-reads state from the freshly-active account.
+      // The schedule runs on the SERVER (per-account
+      // sync.auto_receive_enabled + auto_receive_interval_minutes), so it
+      // keeps fetching while this window is closed / minimized or the user
+      // is on the phone. This module only:
+      //   • mirrors the server flag into the toolbar checkbox and flips it
+      //     via POST /api/accounts/{id}/auto-receive;
+      //   • watches /api/tasks/active and silently attaches to a running
+      //     server auto-receive so the list refreshes when it finishes.
       const AutoReceive = (() => {
-        let timerId = null;
-        let currentAccountId = null;
-        let currentIntervalMs = 0;
+        let watchTimer = null;
+        const handledTaskIds = new Set();
 
-        function storageKey(accountId) {
+        function legacyKey(accountId) {
           return `auto_receive_on:${accountId || ""}`;
         }
-        function isOn(accountId) {
-          try {
-            return localStorage.getItem(storageKey(accountId)) === "1";
-          } catch (_) { return false; }
-        }
-        function persistOn(accountId, on) {
-          try {
-            if (on) localStorage.setItem(storageKey(accountId), "1");
-            else localStorage.removeItem(storageKey(accountId));
-          } catch (_) {}
-        }
-        function intervalMsFor(account) {
+        function intervalMinFor(account) {
           const raw = Number(account?.sync?.auto_receive_interval_minutes);
-          const min = Number.isFinite(raw) && raw >= 1 && raw <= 1440 ? raw : 15;
-          return min * 60 * 1000;
+          return Number.isFinite(raw) && raw >= 1 && raw <= 1440 ? raw : 15;
         }
-        function stop() {
-          if (timerId) { clearInterval(timerId); timerId = null; }
-          currentAccountId = null;
-          currentIntervalMs = 0;
+        function serverOn(account) {
+          return !!account?.sync?.auto_receive_enabled;
         }
-        async function tick() {
-          // Never spawn an auto-receive while another task is running —
-          // the backend rejects concurrent tasks per user, and firing a
-          // second one just to see the "existing" response wastes a
-          // round-trip. Wait for the next interval instead. Silent mode
-          // in receiveEmails() also auto-detaches on terminal so the
-          // slot clears for the next tick.
-          if (TaskPoll.isRunning?.()) return;
-          try {
-            await receiveEmails({ silent: true });
-          } catch (_) {
-            // receiveEmails already surfaces its own errors via TaskPoll's
-            // status flow; swallow here so a single failure doesn't kill
-            // the timer.
+        async function setServer(account, on) {
+          const resp = await api(
+            `/api/accounts/${encodeURIComponent(account.id)}/auto-receive`,
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ enabled: !!on }),
+            },
+          );
+          account.sync = { ...(account.sync || {}), ...resp };
+          return resp;
+        }
+        function onAutoDone(info) {
+          const r = info.result || {};
+          const stored = r.stored ?? 0;
+          if (info.status === "done" && stored > 0) {
+            setStatus(`自动收信：新增 ${stored} 封`, "success");
           }
+          refreshAll().catch(() => {});
         }
-        function start(account) {
-          stop();
-          if (!account || !account.id) return;
-          currentAccountId = account.id;
-          currentIntervalMs = intervalMsFor(account);
-          timerId = setInterval(tick, currentIntervalMs);
+        async function watch() {
+          if (document.hidden) return;
+          if (TaskPoll.isRunning?.()) return;
+          let resp;
+          try { resp = await api("/api/tasks/active"); } catch (_) { return; }
+          const task = resp && resp.task;
+          if (!task || task.kind !== "receive" || !task.progress?.auto) return;
+          if (handledTaskIds.has(task.id)) return;
+          handledTaskIds.add(task.id);
+          TaskPoll.attachSilent(task, onAutoDone);
         }
-        // Sync the toolbar checkbox to the current state and (re)arm the
-        // timer if needed. Called on boot and when the active account
-        // changes.
+        function startWatch() {
+          if (watchTimer) return;
+          watchTimer = setInterval(watch, 30 * 1000);
+          document.addEventListener("visibilitychange", () => {
+            if (!document.hidden) watch();
+          });
+          watch();
+        }
+        function stop() {}
         function syncToolbar(account) {
+          startWatch();
           const box = document.getElementById("auto_receive_toggle");
           const txt = document.getElementById("auto_receive_toggle_text");
-          if (!box || !account) { stop(); return; }
-          const on = isOn(account.id);
+          if (!box || !account) return;
+          // One-time migration of the old per-browser flag to the server.
+          let legacy = false;
+          try { legacy = localStorage.getItem(legacyKey(account.id)) === "1"; } catch (_) {}
+          if (legacy) {
+            try { localStorage.removeItem(legacyKey(account.id)); } catch (_) {}
+            if (!serverOn(account)) {
+              setServer(account, true)
+                .then(() => syncToolbar(account))
+                .catch(() => {});
+            }
+          }
+          const on = serverOn(account);
           box.checked = on;
           if (txt) {
-            const raw = Number(account?.sync?.auto_receive_interval_minutes);
-            const min = Number.isFinite(raw) && raw >= 1 && raw <= 1440 ? raw : 15;
             txt.textContent = on
-              ? `⏱ 自动收信 (${min} 分钟)`
+              ? `⏱ 自动收信 (${intervalMinFor(account)} 分钟)`
               : "⏱ 自动收信";
           }
-          if (on) start(account);
-          else stop();
         }
-        // User flipped the checkbox in the toolbar.
-        function onToggle(on) {
+        async function onToggle(on) {
           if (!ACTIVE_ACCOUNT) return;
-          persistOn(ACTIVE_ACCOUNT.id, !!on);
+          const box = document.getElementById("auto_receive_toggle");
+          try {
+            await setServer(ACTIVE_ACCOUNT, !!on);
+          } catch (err) {
+            if (box) box.checked = !on;
+            setStatus(`设置自动收信失败：${err.message || err}`, "error");
+            return;
+          }
           syncToolbar(ACTIVE_ACCOUNT);
           if (on) {
             setStatus(
-              `已开启自动收信,每 ${
-                Math.round(currentIntervalMs / 60000)
-              } 分钟一次`,
+              `已开启自动收信（服务器端运行，关闭窗口后仍有效），每 ${intervalMinFor(ACTIVE_ACCOUNT)} 分钟一次`,
               "success",
             );
           } else {
             setStatus("已关闭自动收信", "info");
           }
         }
-        return { syncToolbar, stop, onToggle };
+        return { syncToolbar, stop, onToggle, isAutoTask: (t) => !!t?.progress?.auto, onAutoDone };
       })();
       function onAutoReceiveToggle(on) { AutoReceive.onToggle(on); }
 
@@ -13086,6 +13117,7 @@
           composeCarryFiles = [];
         }
         replyingToInboxId = data.replyToInboxId || null;
+        forwardingInboxId = mode === "forward" ? (data.originalId || null) : null;
         renderComposeAttachments();
         renderCarryBanner();
         // Forward with the "carry by default" flag → auto-attach after
@@ -13941,6 +13973,7 @@
         $("compose_window").classList.remove("open");
         hideCloseConfirm();
         replyingToInboxId = null;
+        forwardingInboxId = null;
         // Restore full-width layout when the dock disappears.
         document.body.classList.remove("compose-docked-active");
         // The reply-history popover is anchored to this window — nowhere
@@ -14077,6 +14110,7 @@
               body,
               draft_id: editingDraftId || null,
               reply_to_inbox_id: replyingToInboxId || null,
+              forward_of_inbox_id: forwardingInboxId || null,
               send_independently: sendIndependently,
             }),
           });

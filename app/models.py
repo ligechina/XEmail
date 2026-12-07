@@ -57,6 +57,9 @@ class SendEmailRequest(BaseModel):
     draft_id: Optional[str] = None
     attach_from_inbox_id: Optional[str] = None
     reply_to_inbox_id: Optional[str] = None
+    # Set when this send is a forward of an inbox email; the original gets
+    # `forwarded=True` so list views can mark it.
+    forward_of_inbox_id: Optional[str] = None
     # When True, the server explodes To/Cc/Bcc into individual sends —
     # one message per unique recipient, each seeing only itself in the
     # To field (Cc/Bcc empty). Cc'd and Bcc'd addresses get their own
@@ -94,6 +97,8 @@ class EmailRecord(BaseModel):
     attachments: List[Attachment] = Field(default_factory=list)
     read: bool = False
     replied: bool = False
+    # Manually forwarded (via 转发) or auto-forwarded by a folder rule.
+    forwarded: bool = False
     pinned: bool = False
     important: bool = False
     # "Handled" flag for important mail. When the user clicks 「已处理」 on
@@ -143,6 +148,10 @@ class SyncSettings(BaseModel):
     # 0 = the toggle exists but no interval is chosen; UI clamps the
     # entry to sensible bounds (5–1440 min = 5 min to 24 h).
     auto_receive_interval_minutes: int = Field(default=15, ge=1, le=1440)
+    # Server-side auto-receive switch. When on, the backend scheduler runs
+    # a receive for this account every `auto_receive_interval_minutes`,
+    # whether or not any browser / phone has the UI open.
+    auto_receive_enabled: bool = False
 
 
 class ConfigPayload(BaseModel):
