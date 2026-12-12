@@ -1206,6 +1206,26 @@ def list_emails_for_account(account_id: str) -> List[Dict[str, Any]]:
     )]
 
 
+def list_emails_by_message_ids(account_id: str, message_ids: List[str]) -> List[Dict[str, Any]]:
+    """Existing emails of one account whose message_id is in
+    `message_ids` (indexed lookup). The receive path dedupes each small
+    batch against just these rows instead of loading — and then rewriting —
+    every email the account has ever stored."""
+    ids = sorted({m for m in (message_ids or []) if m})
+    if not account_id or not ids:
+        return []
+    out: List[Dict[str, Any]] = []
+    conn = _get_conn()
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        q = ",".join("?" * len(chunk))
+        out.extend(json.loads(r[0]) for r in conn.execute(
+            f"SELECT data_json FROM emails WHERE account_id = ? AND message_id IN ({q}) ORDER BY rowid",
+            (account_id, *chunk),
+        ))
+    return out
+
+
 def list_known_imap_uids(account_id: str) -> set:
     """Set of `str(imap_uid)` values for one account. Indexed query — the
     receive flow uses this to skip mail it has already stored, without

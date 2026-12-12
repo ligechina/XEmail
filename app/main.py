@@ -21,7 +21,7 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import (
     BackgroundTasks,
@@ -201,6 +201,7 @@ from app.storage import (
     list_contacts_for_account,
     list_drafts_for_account,
     list_emails_for_account,
+    list_emails_by_message_ids,
     list_experiences_for_account,
     list_fixed_rules_for_account,
     list_known_imap_uids,
@@ -3519,8 +3520,7 @@ def _launch_receive_task(
                 return
             for item in batch_records:
                 item["account_id"] = active_id
-            own_old = list_emails_for_account(active_id)
-            merged, stored = dedupe_by_message_id(own_old, batch_records)
+            merged, stored = _dedupe_batch_against_store(active_id, batch_records)
 
             finalized: List[Dict] = []
             for rec in merged:
@@ -4753,6 +4753,22 @@ def _bg_append_sent(account_id: str, raw_message: bytes) -> None:
         pass
 
 
+def _dedupe_batch_against_store(account_id: str, batch: List[Dict]) -> Tuple[List[Dict], int]:
+    """Dedupe a freshly fetched batch against what this account already
+    stores and return (records_to_write, newly_added_count).
+
+    Only rows sharing a Message-ID with the batch are loaded, and only
+    records that are new or upgraded (empty → has body/attachments) are
+    returned. The old code loaded *every* email of the account and wrote
+    all of them back per 10-mail batch — after the history import that is
+    5k+ full rows (+ FTS + sync_log) per batch, and it re-ran auto-forward
+    over all historical mail."""
+    old = list_emails_by_message_ids(account_id, [r.get("message_id") for r in batch])
+    old_ids = {id(x) for x in old}
+    merged, added = dedupe_by_message_id(old, batch)
+    return [r for r in merged if id(r) not in old_ids], added
+
+
 def _maybe_auto_forward(record: Dict[str, Any]) -> bool:
     """If the email's current `category` has an enabled forward rule and
     hasn't been forwarded for that folder yet, send a Fwd: copy via the
@@ -5578,8 +5594,7 @@ def receive_mail(
     for item in fetched:
         item["account_id"] = active_id
 
-    own_old = list_emails_for_account(active_id)
-    merged, stored = dedupe_by_message_id(own_old, fetched)
+    merged, stored = _dedupe_batch_against_store(active_id, fetched)
 
     # Materialise pending attachments under each kept record's final id, then
     # strip the in-memory blobs so they don't leak into the persisted row.
@@ -5669,8 +5684,7 @@ def receive_mail_stream(
             return
         for item in batch_records:
             item["account_id"] = active_id
-        own_old = list_emails_for_account(active_id)
-        merged, stored = dedupe_by_message_id(own_old, batch_records)
+        merged, stored = _dedupe_batch_against_store(active_id, batch_records)
 
         finalized: List[Dict] = []
         for rec in merged:
