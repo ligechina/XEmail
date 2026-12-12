@@ -4923,6 +4923,15 @@
               }
             }
             if (cb) { try { cb(info); } catch (_) {} }
+            // A receive that finished cleanly needs no user action: show
+            // the result briefly, then close + ack on its own. Errors and
+            // cancellations stay open so the user can read why.
+            if (!silentMode && info.kind === "receive" && info.status === "done" && !info.error) {
+              const tid = info.id;
+              setTimeout(() => {
+                if (currentTaskId === tid) closeCurrent();
+              }, 1500);
+            }
             return;
           }
           pollTimer = setTimeout(poll, silentMode ? 1500 : 500);
